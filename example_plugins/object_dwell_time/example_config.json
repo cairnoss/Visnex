@@ -1,0 +1,4 @@
+{
+  "alert_threshold_sec": 20.0,
+  "target_classes": ["person", "car"]
+}

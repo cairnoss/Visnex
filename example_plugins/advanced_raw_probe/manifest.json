@@ -1,0 +1,24 @@
+{
+  "id": "advanced_raw_probe",
+  "name": "Advanced Raw Pad Probe (Mode B)",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "description": "Administrator-approved Mode B native DeepStream GStreamer pad probe reading pyds NvDsBatchMeta.",
+  "entrypoint": "advanced_raw_probe.py",
+  "class_name": "ProbeModule",
+  "execution_mode": "probe",
+  "attach_point": "post_tracker",
+  "trust_level": "trusted",
+  "requires": {
+    "object_detection": true,
+    "tracking": false,
+    "required_classes": []
+  },
+  "parameters": {
+    "annotate_osd": {
+      "type": "boolean",
+      "label": "Annotate NvDsDisplayMeta OSD",
+      "default": true
+    }
+  }
+}

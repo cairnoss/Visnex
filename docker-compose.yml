@@ -1,0 +1,109 @@
+services:
+  deepstream-studio:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        DEEPSTREAM_IMAGE: ${DEEPSTREAM_IMAGE:-nvcr.io/nvidia/deepstream:8.0-triton-multiarch}
+    container_name: deepstream-studio
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"
+      - "8554:8554"
+    environment:
+      ENGINE_MODE: ${ENGINE_MODE:-deepstream}
+      DATA_DIR: /data
+      DATABASE_URL: ${DATABASE_URL:-sqlite+aiosqlite:////data/db/deepstream_studio.db}
+      JWT_SECRET: ${JWT_SECRET:-change-this-jwt-secret-in-production-min-32-chars}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
+      DEFAULT_ADMIN_USER: ${DEFAULT_ADMIN_USER:-admin}
+      DEFAULT_ADMIN_PASSWORD: ${DEFAULT_ADMIN_PASSWORD:-changeme123}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-512}
+      WEBRTC_WHEP_BASE_URL: ${WEBRTC_WHEP_BASE_URL:-http://localhost:8889}
+    volumes:
+      - ds_db:/data/db
+      - ds_models:/data/models
+      - ds_engines:/data/engines
+      - ds_plugins:/data/plugins
+      - ds_configs:/data/configs
+      - ds_snapshots:/data/snapshots
+      - ds_recordings:/data/recordings
+      - ds_logs:/data/logs
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["postgres"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: deepstream_studio
+      POSTGRES_USER: deepstream
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-deepstream_pass}
+    volumes:
+      - ds_postgres:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
+  mqtt:
+    image: eclipse-mosquitto:2
+    profiles: ["mqtt"]
+    restart: unless-stopped
+    ports:
+      - "1883:1883"
+      - "9001:9001"
+
+  kafka:
+    image: redpandadata/redpanda:v24.2.11
+    profiles: ["kafka"]
+    restart: unless-stopped
+    command:
+      - redpanda
+      - start
+      - --overprovisioned
+      - --smp=1
+      - --memory=512M
+      - --reserve-memory=0M
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://kafka:9092,external://localhost:19092
+    ports:
+      - "19092:19092"
+
+  mediamtx:
+    image: bluenviron/mediamtx:latest
+    profiles: ["webrtc"]
+    restart: unless-stopped
+    ports:
+      - "8889:8889"
+      - "8555:8554"
+
+  prometheus:
+    image: prom/prometheus:latest
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    volumes:
+      - ./configs/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+
+volumes:
+  ds_db:
+  ds_models:
+  ds_engines:
+  ds_plugins:
+  ds_configs:
+  ds_snapshots:
+  ds_recordings:
+  ds_logs:
+  ds_postgres:

@@ -1,0 +1,6 @@
+{
+  "vehicle_classes": ["car", "truck", "bus", "motorcycle"],
+  "min_confidence": 0.4,
+  "line_id": "",
+  "roi_id": ""
+}

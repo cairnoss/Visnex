@@ -1,0 +1,10 @@
+{
+  "event_type": "custom_rule_matched",
+  "match_class": "person",
+  "min_confidence": 0.5,
+  "min_count": 1,
+  "severity": "info",
+  "badge_color": "#76B900",
+  "cooldown_seconds": 5.0,
+  "custom_tag": "rule_v1"
+}

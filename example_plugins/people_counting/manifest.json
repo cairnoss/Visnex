@@ -1,0 +1,51 @@
+{
+  "id": "people_counting",
+  "name": "People Counting",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "description": "Counts people currently visible in the camera or selected ROI and tracks unique tracked IDs.",
+  "entrypoint": "people_counting.py",
+  "class_name": "LogicModule",
+  "execution_mode": "metadata",
+  "attach_point": "post_tracker",
+  "trust_level": "trusted",
+  "requires": {
+    "object_detection": true,
+    "tracking": true,
+    "required_classes": ["person"]
+  },
+  "parameters": {
+    "person_label": {
+      "type": "string",
+      "label": "Person Class Label",
+      "default": "person"
+    },
+    "min_confidence": {
+      "type": "float",
+      "label": "Minimum Confidence",
+      "default": 0.4,
+      "min": 0.05,
+      "max": 1.0,
+      "step": 0.05
+    },
+    "roi_id": {
+      "type": "polygon",
+      "label": "Optional Counting ROI",
+      "default": ""
+    },
+    "emit_interval_frames": {
+      "type": "integer",
+      "label": "Periodic Emit Interval (frames)",
+      "default": 15,
+      "min": 1,
+      "max": 3600
+    },
+    "event_cooldown": {
+      "type": "duration",
+      "label": "Event Cooldown (sec)",
+      "default": 2.0,
+      "min": 0,
+      "max": 300
+    }
+  }
+}

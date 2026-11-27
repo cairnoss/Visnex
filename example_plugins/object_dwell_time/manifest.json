@@ -1,0 +1,32 @@
+{
+  "id": "object_dwell_time",
+  "name": "Object Dwell Time",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "description": "Measures dwell duration of tracked objects in parking or queue zones.",
+  "entrypoint": "object_dwell_time.py",
+  "class_name": "LogicModule",
+  "execution_mode": "metadata",
+  "attach_point": "post_tracker",
+  "trust_level": "trusted",
+  "requires": {
+    "object_detection": true,
+    "tracking": true,
+    "required_classes": ["person", "car"]
+  },
+  "parameters": {
+    "alert_threshold_sec": {
+      "type": "duration",
+      "label": "Dwell Alert Threshold (sec)",
+      "default": 20.0,
+      "min": 1,
+      "max": 86400
+    },
+    "target_classes": {
+      "type": "object_class",
+      "label": "Tracked Classes",
+      "default": ["person", "car"],
+      "options": ["person", "car", "truck"]
+    }
+  }
+}

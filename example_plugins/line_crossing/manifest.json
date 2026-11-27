@@ -1,0 +1,30 @@
+{
+  "id": "line_crossing",
+  "name": "Line Crossing",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "description": "Counts directional entry and exit crossings across virtual lines.",
+  "entrypoint": "line_crossing.py",
+  "class_name": "LogicModule",
+  "execution_mode": "metadata",
+  "attach_point": "post_tracker",
+  "trust_level": "trusted",
+  "requires": {
+    "object_detection": true,
+    "tracking": true,
+    "required_classes": ["person"]
+  },
+  "parameters": {
+    "target_classes": {
+      "type": "object_class",
+      "label": "Tracked Classes",
+      "default": ["person"],
+      "options": ["person", "car", "truck", "motorcycle", "bicycle"]
+    },
+    "line_id": {
+      "type": "line",
+      "label": "Virtual Line",
+      "default": ""
+    }
+  }
+}

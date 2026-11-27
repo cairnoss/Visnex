@@ -1,0 +1,7 @@
+{
+  "person_label": "person",
+  "min_confidence": 0.4,
+  "roi_id": "",
+  "emit_interval_frames": 15,
+  "event_cooldown": 2.0
+}

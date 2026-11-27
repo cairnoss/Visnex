@@ -1,0 +1,39 @@
+{
+  "schema_version": "1.0",
+  "pipeline_id": "multi_camera_shared_inference",
+  "name": "Multi-Camera Shared Inference & Multi-Logic Fan-out",
+  "description": "Two cameras sharing one batched PGIE + NvDCF tracker feeding Crowd, Intrusion, and Line Crossing logic modules simultaneously.",
+  "settings": {
+    "gpu_id": 0,
+    "batch_size": 2,
+    "mux_width": 1280,
+    "mux_height": 720,
+    "restart_policy": "on-failure",
+    "max_queue_size": 64,
+    "backpressure_policy": "drop_oldest"
+  },
+  "nodes": [
+    { "id": "cam_north", "type": "rtsp_camera", "label": "North Gate", "position": { "x": 40, "y": 80 }, "config": { "camera_id": "cam_01", "rtsp_url": "rtsp://127.0.0.1:8554/north" } },
+    { "id": "cam_south", "type": "rtsp_camera", "label": "South Gate", "position": { "x": 40, "y": 240 }, "config": { "camera_id": "cam_02", "rtsp_url": "rtsp://127.0.0.1:8554/south" } },
+    { "id": "mux_main", "type": "streammux", "label": "Stream Mux (Batch=2)", "position": { "x": 280, "y": 160 }, "config": { "batch_size": 2 } },
+    { "id": "pgie_shared", "type": "object_detector", "label": "Shared PGIE Detector", "position": { "x": 510, "y": 160 }, "config": { "model_id": "default_yolov8", "batch_size": 2 } },
+    { "id": "tracker_shared", "type": "tracker", "label": "Shared NvDCF Tracker", "position": { "x": 740, "y": 160 }, "config": { "tracker_type": "NvDCF" } },
+    { "id": "logic_crowd", "type": "custom_logic", "label": "Crowd Detection", "position": { "x": 980, "y": 60 }, "config": { "logic_id": "crowd_detection" } },
+    { "id": "logic_intrusion", "type": "custom_logic", "label": "Intrusion Detection", "position": { "x": 980, "y": 160 }, "config": { "logic_id": "intrusion_detection" } },
+    { "id": "logic_line", "type": "custom_logic", "label": "Line Crossing", "position": { "x": 980, "y": 260 }, "config": { "logic_id": "line_crossing" } },
+    { "id": "out_preview", "type": "live_preview", "label": "Video Wall Output", "position": { "x": 1240, "y": 120 }, "config": {} },
+    { "id": "out_db", "type": "database", "label": "Event Store", "position": { "x": 1240, "y": 240 }, "config": {} }
+  ],
+  "edges": [
+    { "id": "e1", "source": "cam_north", "target": "mux_main" },
+    { "id": "e2", "source": "cam_south", "target": "mux_main" },
+    { "id": "e3", "source": "mux_main", "target": "pgie_shared" },
+    { "id": "e4", "source": "pgie_shared", "target": "tracker_shared" },
+    { "id": "e5", "source": "tracker_shared", "target": "logic_crowd" },
+    { "id": "e6", "source": "tracker_shared", "target": "logic_intrusion" },
+    { "id": "e7", "source": "tracker_shared", "target": "logic_line" },
+    { "id": "e8", "source": "logic_crowd", "target": "out_preview" },
+    { "id": "e9", "source": "logic_intrusion", "target": "out_db" },
+    { "id": "e10", "source": "logic_line", "target": "out_db" }
+  ]
+}

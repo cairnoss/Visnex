@@ -1,0 +1,7 @@
+{
+  "target_classes": ["person"],
+  "roi_id": "",
+  "severity": "warning",
+  "min_confidence": 0.4,
+  "alert_cooldown": 10.0
+}

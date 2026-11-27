@@ -1,0 +1,6 @@
+{
+  "max_dwell_seconds": 15.0,
+  "alert_cooldown": 30.0,
+  "target_classes": ["person"],
+  "roi_id": ""
+}

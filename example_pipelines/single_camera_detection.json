@@ -1,0 +1,66 @@
+{
+  "schema_version": "1.0",
+  "pipeline_id": "single_camera_detection",
+  "name": "Single Camera Person & Vehicle Detection",
+  "description": "Standard RTSP -> NVDEC -> Streammux -> PGIE -> NvDCF Tracker -> People Counting -> Live Preview",
+  "settings": {
+    "gpu_id": 0,
+    "batch_size": 1,
+    "mux_width": 1280,
+    "mux_height": 720,
+    "restart_policy": "on-failure",
+    "max_queue_size": 32,
+    "backpressure_policy": "drop_oldest"
+  },
+  "nodes": [
+    {
+      "id": "cam_entrance",
+      "type": "rtsp_camera",
+      "label": "Main Entrance Camera",
+      "position": { "x": 60, "y": 140 },
+      "config": { "camera_id": "cam_01", "rtsp_url": "rtsp://127.0.0.1:8554/entrance" }
+    },
+    {
+      "id": "mux_1",
+      "type": "streammux",
+      "label": "Stream Mux",
+      "position": { "x": 280, "y": 140 },
+      "config": { "batch_size": 1 }
+    },
+    {
+      "id": "pgie_yolo",
+      "type": "object_detector",
+      "label": "Primary Detector (YOLO/COCO)",
+      "position": { "x": 500, "y": 140 },
+      "config": { "model_id": "default_yolov8", "batch_size": 1, "interval": 0 }
+    },
+    {
+      "id": "tracker_nvdcf",
+      "type": "tracker",
+      "label": "NvDCF Multi-Object Tracker",
+      "position": { "x": 740, "y": 140 },
+      "config": { "tracker_type": "NvDCF", "tracker_width": 640, "tracker_height": 384 }
+    },
+    {
+      "id": "logic_people",
+      "type": "custom_logic",
+      "label": "People Counting",
+      "position": { "x": 980, "y": 80 },
+      "config": { "logic_id": "people_counting", "attach_point": "post_tracker" }
+    },
+    {
+      "id": "preview_out",
+      "type": "live_preview",
+      "label": "Live WebSocket Preview",
+      "position": { "x": 1220, "y": 140 },
+      "config": {}
+    }
+  ],
+  "edges": [
+    { "id": "e1", "source": "cam_entrance", "target": "mux_1" },
+    { "id": "e2", "source": "mux_1", "target": "pgie_yolo" },
+    { "id": "e3", "source": "pgie_yolo", "target": "tracker_nvdcf" },
+    { "id": "e4", "source": "tracker_nvdcf", "target": "logic_people" },
+    { "id": "e5", "source": "logic_people", "target": "preview_out" }
+  ]
+}

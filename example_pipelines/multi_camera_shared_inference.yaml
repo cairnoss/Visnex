@@ -1,0 +1,59 @@
+schema_version: "1.0"
+pipeline_id: multi_camera_shared_inference_yaml
+name: Multi-Camera Shared Inference (YAML)
+description: YAML pipeline definition demonstrating configuration-driven DeepStream orchestration.
+settings:
+  gpu_id: 0
+  batch_size: 2
+  mux_width: 1280
+  mux_height: 720
+  restart_policy: on-failure
+nodes:
+  - id: cam_north
+    type: rtsp_camera
+    label: North Gate
+    config:
+      camera_id: cam_01
+      rtsp_url: rtsp://127.0.0.1:8554/north
+  - id: cam_south
+    type: rtsp_camera
+    label: South Gate
+    config:
+      camera_id: cam_02
+      rtsp_url: rtsp://127.0.0.1:8554/south
+  - id: mux_main
+    type: streammux
+    label: Stream Mux
+    config:
+      batch_size: 2
+  - id: pgie_shared
+    type: object_detector
+    label: Shared YOLO Detector
+    config:
+      model_id: default_yolov8
+      batch_size: 2
+  - id: tracker_shared
+    type: tracker
+    label: NvDCF Tracker
+    config:
+      tracker_type: NvDCF
+  - id: out_preview
+    type: live_preview
+    label: Live Preview
+    config: {}
+edges:
+  - id: e1
+    source: cam_north
+    target: mux_main
+  - id: e2
+    source: cam_south
+    target: mux_main
+  - id: e3
+    source: mux_main
+    target: pgie_shared
+  - id: e4
+    source: pgie_shared
+    target: tracker_shared
+  - id: e5
+    source: tracker_shared
+    target: out_preview

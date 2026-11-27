@@ -1,0 +1,43 @@
+{
+  "id": "vehicle_counting",
+  "name": "Vehicle Counting",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "description": "Counts vehicles by class via virtual line crossing or zone entry.",
+  "entrypoint": "vehicle_counting.py",
+  "class_name": "LogicModule",
+  "execution_mode": "metadata",
+  "attach_point": "post_tracker",
+  "trust_level": "trusted",
+  "requires": {
+    "object_detection": true,
+    "tracking": true,
+    "required_classes": ["car", "truck", "bus", "motorcycle"]
+  },
+  "parameters": {
+    "vehicle_classes": {
+      "type": "multi_select",
+      "label": "Vehicle Classes",
+      "default": ["car", "truck", "bus", "motorcycle"],
+      "options": ["car", "truck", "bus", "motorcycle", "bicycle"]
+    },
+    "min_confidence": {
+      "type": "float",
+      "label": "Minimum Confidence",
+      "default": 0.4,
+      "min": 0.05,
+      "max": 1.0,
+      "step": 0.05
+    },
+    "line_id": {
+      "type": "line",
+      "label": "Optional Counting Line",
+      "default": ""
+    },
+    "roi_id": {
+      "type": "polygon",
+      "label": "Optional Counting Zone",
+      "default": ""
+    }
+  }
+}

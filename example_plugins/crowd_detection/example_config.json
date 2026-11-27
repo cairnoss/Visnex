@@ -1,0 +1,7 @@
+{
+  "threshold": 5,
+  "alert_cooldown": 10.0,
+  "min_confidence": 0.4,
+  "roi_id": "",
+  "enabled": true
+}
