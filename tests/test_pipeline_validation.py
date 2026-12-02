@@ -114,3 +114,27 @@ def test_shared_inference_deduplication_in_compiler():
     assert plan.deduplicated_inference_count == 1
     assert plan.batch_size == 2
     assert len(plan.logic_consumers) == 2
+
+
+def test_compiler_clamps_batch_size_to_actual_source_count():
+    cfg = PipelineConfig.model_validate(
+        {
+            "pipeline_id": "clamped_pipe",
+            "name": "Clamped",
+            "settings": {"batch_size": 4},
+            "nodes": [
+                {"id": "cam1", "type": "rtsp_camera", "config": {"camera_id": "cam_01"}},
+                {"id": "mux", "type": "streammux", "config": {"batch_size": 4}},
+                {"id": "det1", "type": "object_detector", "config": {"model_id": "deepstream_trafficcamnet", "batch_size": 4}},
+                {"id": "out", "type": "live_preview", "config": {}},
+            ],
+            "edges": [
+                {"id": "e1", "source": "cam1", "target": "mux"},
+                {"id": "e2", "source": "mux", "target": "det1"},
+                {"id": "e3", "source": "det1", "target": "out"},
+            ],
+        }
+    )
+    plan = PipelineCompiler().compile(cfg)
+    assert plan.batch_size == 1
+    assert plan.inference_stages[0].batch_size == 1

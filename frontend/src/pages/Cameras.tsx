@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiRequest } from "../services/api";
 import { Badge, Button, Card, NativeDialog } from "../components/ui/Primitives";
+import { CameraFeedViewer } from "../components/CameraFeedViewer";
 import { ManifestForm, ManifestParamDef } from "../components/ManifestForm";
 import { ROIData, RoiCanvasEditor } from "../roi-editor/RoiCanvasEditor";
 
@@ -14,6 +15,7 @@ interface CameraItem {
   width: number;
   height: number;
   expected_fps: number;
+  assigned_pipeline_id?: string | null;
   status: string;
   current_fps: number;
   enabled: boolean;
@@ -30,10 +32,13 @@ export const CamerasPage: React.FC = () => {
   const qc = useQueryClient();
   const [addOpen, setAddOpen] = useState(false);
   const [roiCamId, setRoiCamId] = useState<string | null>(null);
+  const [previewCam, setPreviewCam] = useState<{ id: string; name: string } | null>(null);
   const [logicCamId, setLogicCamId] = useState<string | null>(null);
   const [selectedLogicId, setSelectedLogicId] = useState<string>("");
   const [logicParams, setLogicParams] = useState<Record<string, unknown>>({});
   const [testResult, setTestResult] = useState<Record<string, unknown> | null>(null);
+  const [aiBusyCamId, setAiBusyCamId] = useState<string | null>(null);
+  const [actionErr, setActionErr] = useState("");
 
   const [form, setForm] = useState({
     name: "",
@@ -54,6 +59,18 @@ export const CamerasPage: React.FC = () => {
   const { data: logicModules = [] } = useQuery({
     queryKey: ["logic-modules"],
     queryFn: () => apiRequest<LogicItem[]>("/api/v1/logic"),
+  });
+
+  const { data: activeStreams = [] } = useQuery({
+    queryKey: ["active-streams"],
+    queryFn: () => apiRequest<Array<{ camera_id: string; pipeline_id: string }>>("/api/v1/streams/active"),
+    refetchInterval: 3000,
+  });
+
+  const { data: deployments = [] } = useQuery({
+    queryKey: ["deployments"],
+    queryFn: () => apiRequest<Array<{ pipeline_id: string; status: string; is_active?: boolean }>>("/api/v1/deployments"),
+    refetchInterval: 3000,
   });
 
   const { data: camDetail } = useQuery({
@@ -87,6 +104,7 @@ export const CamerasPage: React.FC = () => {
   });
 
   const activeLogic = logicModules.find((m) => m.id === (selectedLogicId || logicModules[0]?.id));
+  const roiCamera = cameras.find((c) => c.id === roiCamId) || null;
 
   return (
     <div className="space-y-5">
@@ -98,6 +116,12 @@ export const CamerasPage: React.FC = () => {
         <Button onClick={() => setAddOpen(true)}>+ Add Camera</Button>
       </div>
 
+      {actionErr && (
+        <div role="alert" className="rounded-md border border-[#ef4444]/40 bg-[#ef4444]/10 px-4 py-2.5 text-xs text-[#fca5a5]">
+          {actionErr}
+        </div>
+      )}
+
       {testResult && (
         <div className="rounded-md border border-[#2d3b4e] bg-[#131a22] px-4 py-2.5 text-xs text-[#e6edf3]">
           Connectivity Test ({String(testResult.redacted_url)}):{" "}
@@ -108,42 +132,108 @@ export const CamerasPage: React.FC = () => {
       )}
 
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-        {cameras.map((c) => (
-          <Card key={c.id} className="space-y-3">
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <h2 className="text-sm font-semibold text-[#e6edf3]">{c.name}</h2>
-                <div className="font-mono text-[11px] text-[#93a1b3]">{c.rtsp_url}</div>
+        {cameras.map((c) => {
+          const streamMatch = activeStreams.find((s) => s.camera_id === c.id);
+          const activeDepMatch = c.assigned_pipeline_id
+            ? deployments.find((d) => d.pipeline_id === c.assigned_pipeline_id && (d.is_active || d.status === "running"))
+            : undefined;
+          const activePipelineId = streamMatch?.pipeline_id || activeDepMatch?.pipeline_id || null;
+          const isAiBusy = aiBusyCamId === c.id;
+
+          return (
+            <Card key={c.id} className="space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-[#e6edf3]">{c.name}</h2>
+                  <div className="font-mono text-[11px] text-[#93a1b3]">{c.rtsp_url}</div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {activePipelineId && <Badge tone="green">AI Active</Badge>}
+                  <Badge tone={c.status === "online" ? "green" : "neutral"}>{c.status}</Badge>
+                </div>
               </div>
-              <Badge tone={c.status === "online" ? "green" : "neutral"}>{c.status}</Badge>
-            </div>
-            <div className="text-xs text-[#93a1b3]">
-              {c.location || "No location"} • {c.width}x{c.height} @ {c.expected_fps} FPS
-              {c.has_credentials && " • Encrypted Credentials"}
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <Button size="sm" variant="secondary" onClick={() => testCam.mutate(c.id)}>
-                Test RTSP
-              </Button>
-              <Button size="sm" variant="secondary" onClick={() => setRoiCamId(c.id)}>
-                ROI Editor
-              </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => {
-                  setLogicCamId(c.id);
-                  if (logicModules[0]) setSelectedLogicId(logicModules[0].id);
-                }}
-              >
-                Assign Logic
-              </Button>
-              <Button size="sm" variant="danger" onClick={() => deleteCam.mutate(c.id)}>
-                Delete
-              </Button>
-            </div>
-          </Card>
-        ))}
+              <div className="text-xs text-[#93a1b3]">
+                {c.location || "No location"} • {c.width}x{c.height} @ {c.expected_fps} FPS
+                {c.has_credentials && " • Encrypted Credentials"}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" onClick={() => setPreviewCam({ id: c.id, name: c.name })}>
+                  Live Preview
+                </Button>
+                {activePipelineId ? (
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    disabled={isAiBusy}
+                    onClick={async () => {
+                      setAiBusyCamId(c.id);
+                      setActionErr("");
+                      try {
+                        await apiRequest(`/api/v1/pipelines/${activePipelineId}/stop`, { method: "POST" });
+                        await Promise.all([
+                          qc.invalidateQueries({ queryKey: ["active-streams"] }),
+                          qc.invalidateQueries({ queryKey: ["deployments"] }),
+                          qc.invalidateQueries({ queryKey: ["cameras"] }),
+                          qc.invalidateQueries({ queryKey: ["monitoring-overview"] }),
+                        ]);
+                      } catch (err) {
+                        setActionErr(err instanceof Error ? err.message : "Failed to stop AI detection.");
+                      } finally {
+                        setAiBusyCamId(null);
+                      }
+                    }}
+                  >
+                    {isAiBusy ? "Stopping AI…" : "Stop AI Detection"}
+                  </Button>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={isAiBusy}
+                    onClick={async () => {
+                      setAiBusyCamId(c.id);
+                      setActionErr("");
+                      try {
+                        await apiRequest(`/api/v1/cameras/${c.id}/quick-deploy`, { method: "POST" });
+                        await Promise.all([
+                          qc.invalidateQueries({ queryKey: ["active-streams"] }),
+                          qc.invalidateQueries({ queryKey: ["deployments"] }),
+                          qc.invalidateQueries({ queryKey: ["cameras"] }),
+                        ]);
+                        setPreviewCam({ id: c.id, name: c.name });
+                      } catch (err) {
+                        setActionErr(err instanceof Error ? err.message : "Failed to start AI detection.");
+                      } finally {
+                        setAiBusyCamId(null);
+                      }
+                    }}
+                  >
+                    {isAiBusy ? "Starting AI…" : "Run AI"}
+                  </Button>
+                )}
+                <Button size="sm" variant="secondary" onClick={() => testCam.mutate(c.id)}>
+                  Test RTSP
+                </Button>
+                <Button size="sm" variant="secondary" onClick={() => setRoiCamId(c.id)}>
+                  ROI Editor
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    setLogicCamId(c.id);
+                    if (logicModules[0]) setSelectedLogicId(logicModules[0].id);
+                  }}
+                >
+                  Assign Logic
+                </Button>
+                <Button size="sm" variant="danger" onClick={() => deleteCam.mutate(c.id)}>
+                  Delete
+                </Button>
+              </div>
+            </Card>
+          );
+        })}
       </div>
 
       <NativeDialog open={addOpen} title="Add RTSP Camera" onClose={() => setAddOpen(false)}>
@@ -212,9 +302,17 @@ export const CamerasPage: React.FC = () => {
         </form>
       </NativeDialog>
 
-      <NativeDialog open={Boolean(roiCamId)} title="Interactive ROI & Virtual Line Editor" onClose={() => setRoiCamId(null)}>
+      <NativeDialog
+        open={Boolean(roiCamId)}
+        size="xl"
+        title={roiCamera ? `ROI & Virtual Line Editor — ${roiCamera.name}` : "Interactive ROI & Virtual Line Editor"}
+        onClose={() => setRoiCamId(null)}
+      >
         {roiCamId && camDetail && (
           <RoiCanvasEditor
+            key={roiCamId}
+            cameraId={roiCamId}
+            cameraName={roiCamera?.name}
             rois={camDetail.rois || []}
             logicModules={logicModules.map((m) => ({ id: m.id, name: m.name }))}
             onSave={async (updatedRois) => {
@@ -226,6 +324,17 @@ export const CamerasPage: React.FC = () => {
               setRoiCamId(null);
             }}
           />
+        )}
+      </NativeDialog>
+
+      <NativeDialog
+        open={Boolean(previewCam)}
+        size="xl"
+        title={previewCam ? `Live Feed & AI Output: ${previewCam.name}` : ""}
+        onClose={() => setPreviewCam(null)}
+      >
+        {previewCam && (
+          <CameraFeedViewer cameraId={previewCam.id} cameraName={previewCam.name} compact />
         )}
       </NativeDialog>
 

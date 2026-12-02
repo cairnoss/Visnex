@@ -80,11 +80,13 @@ export function Badge({
 export function NativeDialog({
   open,
   title,
+  size = "md",
   onClose,
   children,
 }: {
   open: boolean;
   title: string;
+  size?: "md" | "xl";
   onClose: () => void;
   children: React.ReactNode;
 }) {
@@ -109,7 +111,7 @@ export function NativeDialog({
         if (ref.current) ref.current.returnValue = "";
         onClose();
       }}
-      className="w-full"
+      className={clsx("w-full", size === "xl" && "ds-dialog-xl")}
     >
       <div className="flex items-center justify-between border-b border-[#243040] px-5 py-3.5">
         <h1 id={titleId} className="text-base font-semibold text-[#e6edf3]">

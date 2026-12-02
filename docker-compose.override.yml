@@ -1,0 +1,14 @@
+services:
+  deepstream-studio:
+    environment:
+      DEV_RELOAD: "true"
+    volumes:
+      - ./backend:/app/backend
+      - ./engine:/app/engine
+      - ./plugin_sdk:/app/plugin_sdk
+      - ./example_plugins:/app/example_plugins
+      - ./example_pipelines:/app/example_pipelines
+      - ./migrations:/app/migrations
+      - ./configs:/app/configs
+      - ./scripts:/app/scripts
+      - ./frontend/dist:/app/frontend/dist

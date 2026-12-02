@@ -33,9 +33,12 @@ from backend.authentication.security import decode_token
 from backend.config import Settings, get_settings
 from backend.database.session import create_all_tables, dispose_db_engine, get_session_factory, init_db_engine
 from backend.services.bootstrap import bootstrap_platform
+from backend.services.direct_preview import DirectPreviewManager
+from backend.services.engine_builder import TensorRTBuildManager
 from backend.services.log_hub import LogHub
 from backend.services.monitoring import TelemetryCollector
 from backend.services.orchestrator import PipelineOrchestrator
+from engine.sources.rtsp import inject_rtsp_credentials
 
 
 def create_app(override_settings: Optional[Settings] = None) -> FastAPI:
@@ -52,12 +55,16 @@ def create_app(override_settings: Optional[Settings] = None) -> FastAPI:
         log_hub = LogHub(log_file=cfg.logs_dir / "deepstream_studio.jsonl")
         telemetry = TelemetryCollector(runtime_mode=cfg.engine_mode)
         orchestrator = PipelineOrchestrator(cfg, vault, log_hub)
+        direct_preview = DirectPreviewManager()
+        engine_builder = TensorRTBuildManager(log_hub)
 
         app.state.settings = cfg
         app.state.vault = vault
         app.state.log_hub = log_hub
         app.state.telemetry = telemetry
         app.state.orchestrator = orchestrator
+        app.state.direct_preview = direct_preview
+        app.state.engine_builder = engine_builder
         app.state.event_subscribers = set()
         app.state.started_at = time.monotonic()
 
@@ -67,7 +74,9 @@ def create_app(override_settings: Optional[Settings] = None) -> FastAPI:
         try:
             yield
         finally:
+            direct_preview.stop_all()
             await orchestrator.stop_all()
+            await engine_builder.stop_all()
             await dispose_db_engine()
 
     app = FastAPI(title=cfg.app_name, version=cfg.app_version, lifespan=lifespan)
@@ -131,20 +140,63 @@ def create_app(override_settings: Optional[Settings] = None) -> FastAPI:
         except Exception:
             return False
 
+    async def _resolve_direct_preview(camera_id: str, feed: str) -> Optional[dict]:
+        from sqlalchemy import select
+        from backend.database.models import Camera
+
+        async with get_session_factory()() as db:
+            cam = (await db.execute(select(Camera).where(Camera.id == camera_id))).scalar_one_or_none()
+        if not cam or not cam.enabled:
+            return None
+        vault: CredentialVault = app.state.vault
+        creds = vault.decrypt_dict(cam.encrypted_credentials) if cam.encrypted_credentials else {}
+        rtsp_url = inject_rtsp_credentials(cam.rtsp_url, creds.get("username"), creds.get("password"))
+        dp: DirectPreviewManager = app.state.direct_preview
+        st = await asyncio.to_thread(dp.get_live_state, camera_id, rtsp_url, cam.transport_protocol)
+        if not st:
+            return None
+        b64 = base64.b64encode(st["jpeg_bytes"]).decode("ascii")
+        return {
+            "camera_id": camera_id,
+            "pipeline_id": "",
+            "frame_number": st["frame_number"],
+            "fps": st["fps"],
+            "width": st["width"],
+            "height": st["height"],
+            "runtime_mode": "direct_preview",
+            "has_raw": True,
+            "has_annotated": False,
+            "raw_frame_b64": b64 if feed in {"raw", "both"} else None,
+            "frame_b64": b64 if feed in {"annotated", "both"} else None,
+            "objects": [],
+            "overlays": [],
+            "rois": [],
+            "lines": [],
+        }
+
     @app.websocket("/ws/streams/{camera_id}")
-    async def ws_stream(websocket: WebSocket, camera_id: str, token: Optional[str] = Query(None)):
+    async def ws_stream(
+        websocket: WebSocket,
+        camera_id: str,
+        token: Optional[str] = Query(None),
+        feed: str = Query("both"),
+    ):
         if not _verify_ws_token(token):
             await websocket.close(code=4401)
             return
         await websocket.accept()
         orch: PipelineOrchestrator = app.state.orchestrator
+        dp: DirectPreviewManager = app.state.direct_preview
         try:
             while True:
-                frame = await orch.fetch_camera_frame(camera_id)
-                state = await orch.fetch_camera_state(camera_id)
-                if frame is not None and state is not None:
-                    state["frame_b64"] = base64.b64encode(frame).decode("ascii")
-                    await websocket.send_json(state)
+                payload = await orch.fetch_camera_dual_payload(camera_id, feed=feed)
+                if payload is not None:
+                    dp.stop_camera(camera_id)
+                    await websocket.send_json(payload)
+                else:
+                    dp_payload = await _resolve_direct_preview(camera_id, feed)
+                    if dp_payload is not None:
+                        await websocket.send_json(dp_payload)
                 await asyncio.sleep(0.1)
         except WebSocketDisconnect:
             pass

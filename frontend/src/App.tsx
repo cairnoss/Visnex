@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-quer
 import {
   Activity,
   Bell,
+  BookOpen,
   Camera,
   Cpu,
   FileText,
@@ -27,6 +28,7 @@ import { EventsPage } from "./pages/Events";
 import { DeploymentsPage } from "./pages/Deployments";
 import { LogsPage } from "./pages/Logs";
 import { SettingsPage } from "./pages/Settings";
+import { UserGuidePage } from "./pages/UserGuide";
 
 const queryClient = new QueryClient();
 
@@ -41,6 +43,7 @@ const NAV_ITEMS = [
   { to: "/deployments", label: "Deployments", icon: Activity },
   { to: "/logs", label: "Logs", icon: FileText },
   { to: "/settings", label: "Settings", icon: Settings },
+  { to: "/guide", label: "User Guide", icon: BookOpen },
 ];
 
 const LoginScreen: React.FC = () => {
@@ -176,6 +179,7 @@ const AppShell: React.FC = () => {
           <Route path="/deployments" element={<DeploymentsPage />} />
           <Route path="/logs" element={<LogsPage />} />
           <Route path="/settings" element={<SettingsPage />} />
+          <Route path="/guide" element={<UserGuidePage />} />
         </Routes>
       </main>
     </div>

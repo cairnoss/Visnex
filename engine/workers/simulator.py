@@ -1,4 +1,4 @@
-"""Explicitly labeled Simulation Mode runner for development/CI hosts without DeepStream."""
+"""Explicitly labeled Simulation Mode runner producing both Raw Live Input and AI Output feeds."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import math
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Optional
 
 from PIL import Image, ImageDraw
 
@@ -19,13 +19,17 @@ from plugin_sdk.models import (
     FrameMetadata,
     ObjectMetadata,
     OverlayInstruction,
-    ROIRegion,
-    VirtualLine,
 )
 
 
+def _encode_jpeg(img: Image.Image, quality: int = 75) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality)
+    return buf.getvalue()
+
+
 class SimulationPipelineRunner:
-    """Generates deterministic moving tracked objects and Pillow frames in simulation mode."""
+    """Generates deterministic moving tracked objects and dual raw/AI Pillow frames in simulation mode."""
 
     def __init__(
         self,
@@ -65,7 +69,6 @@ class SimulationPipelineRunner:
     def _synthesize_objects(self, cam_idx: int, t: float, w: int, h: int) -> list[ObjectMetadata]:
         """Create deterministic moving person & vehicle tracks across the frame."""
         objs: list[ObjectMetadata] = []
-        # 2 moving persons (cross horizontal/vertical midlines and linger inside center ROI)
         for p in range(2):
             phase = t * 0.45 + p * 2.1 + cam_idx * 0.7
             cx = 0.5 + 0.36 * math.sin(phase)
@@ -83,7 +86,6 @@ class SimulationPipelineRunner:
                     bbox=BoundingBox.from_pixels(left, top, bw * w, bh * h, w, h),
                 )
             )
-        # 1 moving vehicle (car)
         vx = ((t * 0.14 + cam_idx * 0.3) % 1.1) - 0.05
         vy = 0.68
         vw, vh = 0.14, 0.14
@@ -98,31 +100,75 @@ class SimulationPipelineRunner:
         )
         return objs
 
-    def _render_frame(
+    def _render_raw_scene(
         self,
+        cam: WorkerCameraSpec,
+        frame_meta: FrameMetadata,
+        objects: list[ObjectMetadata],
+    ) -> Image.Image:
+        """Render clean live input camera scene WITHOUT AI boxes, ROIs, or overlays."""
+        w, h = 640, 360
+        img = Image.new("RGB", (w, h), (15, 20, 28))
+        draw = ImageDraw.Draw(img)
+
+        # Subtle surveillance floor perspective grid
+        for gx in range(0, w, 64):
+            draw.line([(gx, 24), (gx, h)], fill=(25, 34, 46), width=1)
+        for gy in range(24, h, 48):
+            draw.line([(0, gy), (w, gy)], fill=(25, 34, 46), width=1)
+        draw.line([(0, int(h * 0.62)), (w, int(h * 0.62))], fill=(36, 49, 66), width=2)
+
+        # Draw natural physical silhouettes of objects (simulating raw camera capture)
+        for obj in objects:
+            x1 = int(obj.bbox.norm_left * w)
+            y1 = int(obj.bbox.norm_top * h)
+            x2 = int((obj.bbox.norm_left + obj.bbox.norm_width) * w)
+            y2 = int((obj.bbox.norm_top + obj.bbox.norm_height) * h)
+            cx = (x1 + x2) // 2
+            if obj.label == "person":
+                head_r = max(4, (x2 - x1) // 4)
+                draw.ellipse([cx - head_r, y1 + 2, cx + head_r, y1 + 2 + head_r * 2], fill=(176, 190, 208))
+                draw.rounded_rectangle(
+                    [x1 + 6, y1 + 2 + head_r * 2, x2 - 6, y2 - 4],
+                    radius=6,
+                    fill=(108, 128, 152),
+                )
+            else:
+                # Vehicle body + wheels
+                draw.rounded_rectangle([x1 + 2, y1 + 8, x2 - 2, y2 - 6], radius=8, fill=(96, 122, 150))
+                draw.rectangle([x1 + 14, y1 + 12, x2 - 14, y1 + 24], fill=(160, 190, 215))
+                draw.ellipse([x1 + 8, y2 - 14, x1 + 22, y2], fill=(32, 38, 48))
+                draw.ellipse([x2 - 22, y2 - 14, x2 - 8, y2], fill=(32, 38, 48))
+
+        draw.rectangle([0, 0, w, 24], fill=(19, 25, 35))
+        draw.text(
+            (8, 6),
+            f"RAW LIVE FEED (SIM) | {cam.name} | {frame_meta.timestamp.strftime('%H:%M:%S')} | {frame_meta.fps:.1f} FPS",
+            fill="#93A1B3",
+        )
+        return img
+
+    def _render_annotated_frame(
+        self,
+        raw_img: Image.Image,
         cam: WorkerCameraSpec,
         frame_meta: FrameMetadata,
         objects: list[ObjectMetadata],
         overlays: list[OverlayInstruction],
     ) -> bytes:
-        w, h = 640, 360
-        img = Image.new("RGB", (w, h), (13, 18, 26))
+        """Clone raw scene and render ROIs, virtual lines, AI detection boxes, and logic overlays."""
+        w, h = raw_img.size
+        img = raw_img.copy()
         draw = ImageDraw.Draw(img)
 
-        # Subtle grid
-        for gx in range(0, w, 64):
-            draw.line([(gx, 0), (gx, h)], fill=(24, 33, 46), width=1)
-        for gy in range(0, h, 60):
-            draw.line([(0, gy), (w, gy)], fill=(24, 33, 46), width=1)
-
-        # Draw configured ROIs
+        # Configured ROIs
         for roi in cam.rois:
             pts = [(int(px * w), int(py * h)) for px, py in roi.get("points", [])]
             if len(pts) >= 3:
-                draw.polygon(pts, outline=roi.get("color", "#76B900"))
+                draw.polygon(pts, outline=roi.get("color", "#76B900"), width=2)
                 draw.text((pts[0][0] + 4, pts[0][1] + 4), roi.get("name", "ROI"), fill="#76B900")
 
-        # Draw configured lines
+        # Configured lines
         for line in cam.lines:
             s = line.get("start", [0.1, 0.5])
             e = line.get("end", [0.9, 0.5])
@@ -132,7 +178,7 @@ class SimulationPipelineRunner:
                 width=2,
             )
 
-        # Draw tracked objects
+        # AI Detections + tracking IDs
         for obj in objects:
             x1 = int(obj.bbox.norm_left * w)
             y1 = int(obj.bbox.norm_top * h)
@@ -141,9 +187,10 @@ class SimulationPipelineRunner:
             color = "#76B900" if obj.label == "person" else "#38BDF8"
             draw.rectangle([x1, y1, x2, y2], outline=color, width=2)
             tag = f"{obj.label} #{obj.tracking_id} {obj.confidence:.2f}"
-            draw.text((x1 + 2, max(2, y1 - 12)), tag, fill=color)
+            draw.rectangle([x1, max(24, y1 - 14), x1 + len(tag) * 6 + 6, max(38, y1)], fill=(12, 18, 26))
+            draw.text((x1 + 3, max(25, y1 - 13)), tag, fill=color)
 
-        # Draw logic-emitted overlays
+        # Logic-emitted overlays
         y_text = 32
         for ov in overlays:
             if ov.kind == "text" and ov.text:
@@ -162,13 +209,10 @@ class SimulationPipelineRunner:
         draw.rectangle([0, 0, w, 24], fill=(22, 29, 40))
         draw.text(
             (8, 6),
-            f"SIMULATION MODE | {cam.name} ({cam.camera_id}) | Frame #{frame_meta.frame_number} | {frame_meta.fps:.1f} FPS",
-            fill="#F59E0B",
+            f"SIMULATION AI OUTPUT | {cam.name} ({cam.camera_id}) | Frame #{frame_meta.frame_number} | {frame_meta.fps:.1f} FPS",
+            fill="#76B900",
         )
-
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=75)
-        return buf.getvalue()
+        return _encode_jpeg(img)
 
     def _loop(self) -> None:
         interval = 1.0 / self.target_fps
@@ -203,18 +247,24 @@ class SimulationPipelineRunner:
                 objects = self._synthesize_objects(idx, elapsed, w, h)
                 self.dispatcher.submit(frame_meta, objects)
                 overlays = self.dispatcher.get_camera_overlays(cam.camera_id)
-                jpeg_bytes = self._render_frame(cam, frame_meta, objects, overlays)
+
+                raw_img = self._render_raw_scene(cam, frame_meta, objects)
+                raw_jpeg = _encode_jpeg(raw_img)
+                annotated_jpeg = self._render_annotated_frame(raw_img, cam, frame_meta, objects, overlays)
 
                 self.stream_hub.publish(
                     CameraFrameState(
                         camera_id=cam.camera_id,
+                        pipeline_id=self.pipeline_id,
                         frame_number=self.frame_count,
                         fps=round(self.current_fps, 2),
                         width=w,
                         height=h,
                         timestamp_iso=now.isoformat(),
                         runtime_mode="simulation",
-                        jpeg_bytes=jpeg_bytes,
+                        raw_jpeg_bytes=raw_jpeg,
+                        annotated_jpeg_bytes=annotated_jpeg,
+                        jpeg_bytes=annotated_jpeg,
                         objects=[
                             {
                                 "class_id": o.class_id,
@@ -241,6 +291,8 @@ class SimulationPipelineRunner:
                             }
                             for ov in overlays
                         ],
+                        rois=cam.rois,
+                        lines=cam.lines,
                     )
                 )
 

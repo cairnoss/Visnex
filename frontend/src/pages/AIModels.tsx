@@ -11,12 +11,36 @@ interface ModelItem {
   framework: string;
   active_version: string;
   labels: string[];
+  build_job?: {
+    status: string;
+    version: string;
+    started_at: string;
+    elapsed_seconds: number;
+    last_log?: string;
+  } | null;
   versions: Array<{
     version: string;
     precision: string;
     validation_status: string;
     engine_build_status: string;
+    engine_path?: string | null;
+    metadata?: {
+      engine_build_message?: string;
+    };
   }>;
+}
+
+function engineBadgeTone(status?: string): "green" | "amber" | "red" | "neutral" {
+  if (status === "ready" || status === "succeeded") return "green";
+  if (status === "building" || status === "queued") return "amber";
+  if (status === "failed" || status === "unavailable" || status === "cancelled") return "red";
+  return "neutral";
+}
+
+function fileBaseName(path?: string | null): string {
+  if (!path) return "";
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
 }
 
 export const AIModelsPage: React.FC = () => {
@@ -32,6 +56,15 @@ export const AIModelsPage: React.FC = () => {
   const { data: models = [] } = useQuery({
     queryKey: ["ai-models"],
     queryFn: () => apiRequest<ModelItem[]>("/api/v1/models"),
+    refetchInterval: (query) => {
+      const list = query.state.data || [];
+      const active = list.some(
+        (m) =>
+          Boolean(m.build_job) ||
+          m.versions.some((v) => v.engine_build_status === "building" || v.engine_build_status === "queued")
+      );
+      return active ? 2500 : false;
+    },
   });
 
   const upload = useMutation({
@@ -122,36 +155,85 @@ export const AIModelsPage: React.FC = () => {
       <div className="grid gap-4 md:grid-cols-2">
         {models.map((m) => {
           const v = m.versions[0];
+          const buildStatus = m.build_job?.status || v?.engine_build_status || "not_built";
+          const isBuilding = Boolean(m.build_job) || buildStatus === "building" || buildStatus === "queued";
+          const hasBuiltEngine = v?.engine_build_status === "succeeded" || v?.engine_build_status === "ready";
+          const liveNote = m.build_job?.last_log || v?.metadata?.engine_build_message;
+          const engineName = fileBaseName(v?.engine_path);
+
           return (
             <Card key={m.id} className="space-y-2.5">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <div>
                   <h2 className="text-sm font-semibold text-[#e6edf3]">{m.name}</h2>
                   <div className="text-xs text-[#93a1b3]">{m.model_type} • {m.role} • {m.framework} v{m.active_version}</div>
                 </div>
-                <Badge tone={v?.validation_status === "valid" ? "green" : "amber"}>{v?.validation_status || "pending"}</Badge>
+                <div className="flex items-center gap-1.5">
+                  <Badge tone={v?.validation_status === "valid" ? "green" : "amber"}>{v?.validation_status || "pending"}</Badge>
+                  <Badge tone={engineBadgeTone(buildStatus)}>TRT: {buildStatus}</Badge>
+                </div>
               </div>
               <div className="text-xs text-[#93a1b3]">
                 Labels ({m.labels.length}): {m.labels.slice(0, 8).join(", ") || "None"}
               </div>
-              <div className="flex gap-2">
+              {engineName && (
+                <div className="truncate text-xs text-[#cbd5e1]" title={v?.engine_path || ""}>
+                  Engine: <span className="font-mono text-[#9ee81f]">{engineName}</span>
+                </div>
+              )}
+              {liveNote && (
+                <div className="truncate rounded border border-[#243040] bg-[#0b0f14] px-2.5 py-1.5 text-xs text-[#93a1b3]" title={liveNote}>
+                  {liveNote}
+                </div>
+              )}
+              <div className="flex flex-wrap gap-2">
                 <Button
                   size="sm"
                   variant="secondary"
+                  disabled={isBuilding}
                   onClick={async () => {
-                    const res = await apiRequest<{ status: string; message: string }>(`/api/v1/models/${m.id}/build-engine`, { method: "POST" });
-                    setStatusMsg(res.message);
-                    qc.invalidateQueries({ queryKey: ["ai-models"] });
+                    try {
+                      const res = await apiRequest<{ status: string; message: string }>(`/api/v1/models/${m.id}/build-engine`, { method: "POST" });
+                      setStatusMsg(res.message);
+                      qc.invalidateQueries({ queryKey: ["ai-models"] });
+                    } catch (err) {
+                      setStatusMsg(err instanceof Error ? err.message : "Failed to start TensorRT engine build.");
+                    }
                   }}
                 >
-                  Build TensorRT Engine
+                  {isBuilding
+                    ? `Building Engine (${Math.round(m.build_job?.elapsed_seconds ?? 0)}s)...`
+                    : hasBuiltEngine
+                      ? "Rebuild TensorRT Engine"
+                      : "Build TensorRT Engine"}
                 </Button>
+                {isBuilding && (
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    onClick={async () => {
+                      try {
+                        const res = await apiRequest<{ message: string }>(`/api/v1/models/${m.id}/build-engine/cancel`, { method: "POST" });
+                        setStatusMsg(res.message);
+                        qc.invalidateQueries({ queryKey: ["ai-models"] });
+                      } catch (err) {
+                        setStatusMsg(err instanceof Error ? err.message : "Failed to cancel build.");
+                      }
+                    }}
+                  >
+                    Cancel Build
+                  </Button>
+                )}
                 <Button
                   size="sm"
                   variant="secondary"
                   onClick={async () => {
-                    await apiRequest(`/api/v1/models/${m.id}/validate`, { method: "POST" });
-                    qc.invalidateQueries({ queryKey: ["ai-models"] });
+                    try {
+                      await apiRequest(`/api/v1/models/${m.id}/validate`, { method: "POST" });
+                      qc.invalidateQueries({ queryKey: ["ai-models"] });
+                    } catch (err) {
+                      setStatusMsg(err instanceof Error ? err.message : "Validation failed.");
+                    }
                   }}
                 >
                   Re-validate
