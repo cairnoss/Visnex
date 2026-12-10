@@ -2,6 +2,8 @@
 
 A modular, configuration-driven, self-hosted **NVIDIA DeepStream Video Analytics Platform**. Add RTSP cameras, upload ONNX/TensorRT AI models, upload Python analytics modules or native GStreamer plugins, draw normalized ROIs/lines, compose pipelines visually, and deploy isolated GPU-accelerated worker processes — **without modifying core source code or rebuilding the Docker image**.
 
+> **Version 0.1.0** · Simulation mode has been verified. Linux NVIDIA GPU and container checks are pending in the implementation record. [Version and project details](version.md)
+
 ## Quickstart (NVIDIA GPU Host)
 
 ```bash

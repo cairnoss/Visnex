@@ -10,19 +10,24 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Uplo
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.api.deps import get_app_settings, record_audit
+from backend.api.deps import get_app_settings, get_engine_builder, record_audit
 from backend.authentication.security import get_current_user, require_roles
 from backend.database.models import AIModel, ModelVersion, User
 from backend.database.session import get_db
 from backend.services.storage import save_upload_file
 from engine.inference.config_generator import NvInferConfigSpec, write_nvinfer_config
-from engine.inference.tensorrt_builder import build_tensorrt_engine, validate_model_artifact
+from engine.inference.tensorrt_builder import validate_model_artifact
 
 router = APIRouter(prefix="/api/v1/models", tags=["models"])
 
 
 @router.get("")
-async def list_models(_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def list_models(
+    request: Request,
+    _user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    builder = get_engine_builder(request)
     models = (await db.execute(select(AIModel))).scalars().all()
     versions = (await db.execute(select(ModelVersion))).scalars().all()
     by_model: dict[str, list[dict]] = {}
@@ -51,6 +56,7 @@ async def list_models(_user: User = Depends(get_current_user), db: AsyncSession 
             "active_version": m.active_version,
             "labels": m.labels_json,
             "config": m.config_json,
+            "build_job": builder.get_job(m.id),
             "versions": by_model.get(m.id, []),
         }
         for m in models
@@ -203,7 +209,7 @@ async def validate_model(
     return {"valid": res.valid, "framework": res.framework, "errors": res.errors, "warnings": res.warnings, "details": res.details}
 
 
-@router.post("/{model_id}/build-engine")
+@router.post("/{model_id}/build-engine", status_code=202)
 async def build_engine(
     model_id: str,
     request: Request,
@@ -211,6 +217,7 @@ async def build_engine(
     db: AsyncSession = Depends(get_db),
 ):
     settings = get_app_settings(request)
+    builder = get_engine_builder(request)
     model = (await db.execute(select(AIModel).where(AIModel.id == model_id))).scalar_one_or_none()
     if not model:
         raise HTTPException(status_code=404, detail="Model not found.")
@@ -225,13 +232,32 @@ async def build_engine(
         raise HTTPException(status_code=400, detail="Active model version does not have an ONNX file to compile.")
 
     engine_out = settings.engines_dir / f"{model.id}_{mv.version}_{mv.precision}.engine"
-    res = build_tensorrt_engine(Path(mv.onnx_path), engine_out, precision=mv.precision)
-    mv.engine_build_status = res["status"]
-    if res["engine_path"]:
-        mv.engine_path = res["engine_path"]
-    await record_audit(db, user=user, action="build_trt_engine", resource_type="ai_model", resource_id=model_id, details=res)
-    await db.commit()
-    return res
+    workspace_mb = int((mv.metadata_json or {}).get("workspace_mb", 1024))
+    return await builder.start_build(
+        model_id=model.id,
+        version=mv.version,
+        onnx_path=Path(mv.onnx_path),
+        engine_output_path=engine_out,
+        precision=mv.precision,
+        config_path=Path(mv.config_path) if mv.config_path else None,
+        workspace_mb=workspace_mb,
+        user_id=user.id,
+        username=user.username,
+    )
+
+
+@router.post("/{model_id}/build-engine/cancel")
+async def cancel_engine_build(
+    model_id: str,
+    request: Request,
+    _user: User = Depends(require_roles("admin", "operator")),
+    db: AsyncSession = Depends(get_db),
+):
+    model = (await db.execute(select(AIModel).where(AIModel.id == model_id))).scalar_one_or_none()
+    if not model:
+        raise HTTPException(status_code=404, detail="Model not found.")
+    builder = get_engine_builder(request)
+    return await builder.cancel_build(model_id)
 
 
 @router.delete("/{model_id}")

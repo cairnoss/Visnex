@@ -46,6 +46,11 @@ dialog:modal {
   max-inline-size: min(92vw, 48rem);
 }
 
+dialog.ds-dialog-xl:modal {
+  max-inline-size: min(96vw, 76rem);
+  max-block-size: 92vh;
+}
+
 dialog::backdrop {
   background: rgba(5, 8, 12, 0.78);
   overflow: hidden;
@@ -111,4 +116,16 @@ textarea:user-invalid {
   background-color: var(--ds-surface-2);
   border-color: var(--ds-border);
   color: var(--ds-text);
+}
+
+@media print {
+  aside,
+  .no-print {
+    display: none !important;
+  }
+
+  main {
+    overflow: visible !important;
+    padding: 0 !important;
+  }
 }

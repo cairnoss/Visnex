@@ -189,7 +189,7 @@ class PipelineCompiler:
                     )
                 )
 
-        batch_size = max(config.settings.batch_size, len(sources) or 1)
+        batch_size = max(1, len(sources))
 
         # Deduplicate shared inference stages by (role, model_id, config_file_path)
         dedup_keys: set[tuple[str, str, str]] = set()
@@ -225,7 +225,7 @@ class PipelineCompiler:
                     model_id=model_id,
                     unique_id=gie_id,
                     config_file_path=cfg_path,
-                    batch_size=int(inf_node.config.get("batch_size") or batch_size),
+                    batch_size=batch_size,
                     interval=int(inf_node.config.get("interval") or 0),
                     operate_on_gie_id=primary_gie_id if role == "secondary" else None,
                     labels=list(model_meta.get("labels") or inf_node.config.get("labels") or []),

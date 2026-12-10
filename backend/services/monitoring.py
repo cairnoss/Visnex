@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+from pathlib import Path
 import time
 from collections import deque
 from datetime import datetime, timezone
@@ -9,6 +11,30 @@ from typing import Any
 
 import psutil
 from prometheus_client import CollectorRegistry, Gauge, generate_latest
+
+
+def _load_pynvml_wsl_fallback(pynvml_mod: Any) -> bool:
+    """Load NVIDIA WSL2 host-mounted libnvidia-ml.so.1 when /usr/lib/x86_64-linux-gnu contains a 0-byte stub."""
+    drivers_root = Path("/usr/lib/wsl/drivers")
+    if not drivers_root.is_dir():
+        return False
+    candidates = [
+        p
+        for p in sorted(drivers_root.glob("*/libnvidia-ml.so.1"))
+        if p.is_file() and p.stat().st_size > 0
+    ]
+    if not candidates:
+        return False
+
+    dxcore = Path("/usr/lib/wsl/lib/libdxcore.so")
+    if dxcore.is_file():
+        try:
+            ctypes.CDLL(str(dxcore), mode=ctypes.RTLD_GLOBAL)
+        except OSError:
+            pass
+
+    pynvml_mod.nvmlLib = ctypes.CDLL(str(candidates[0]))
+    return True
 
 
 class TelemetryCollector:
@@ -34,7 +60,13 @@ class TelemetryCollector:
         try:
             import pynvml  # type: ignore
 
-            pynvml.nvmlInit()
+            try:
+                pynvml.nvmlInit()
+            except Exception:
+                if not _load_pynvml_wsl_fallback(pynvml):
+                    raise
+                pynvml.nvmlInit()
+
             try:
                 count = pynvml.nvmlDeviceGetCount()
                 for idx in range(count):
@@ -42,20 +74,36 @@ class TelemetryCollector:
                     name = pynvml.nvmlDeviceGetName(handle)
                     if isinstance(name, bytes):
                         name = name.decode("utf-8", errors="ignore")
-                    util = pynvml.nvmlDeviceGetUtilizationRates(handle)
-                    mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
+
+                    try:
+                        util_rates = pynvml.nvmlDeviceGetUtilizationRates(handle)
+                        util_pct = int(util_rates.gpu)
+                    except Exception:
+                        util_pct = 0
+
+                    try:
+                        mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
+                        mem_used_mb = round(mem.used / (1024 * 1024), 1)
+                        mem_total_mb = round(mem.total / (1024 * 1024), 1)
+                        mem_pct = round((mem.used / max(1, mem.total)) * 100.0, 1)
+                    except Exception:
+                        mem_used_mb = 0.0
+                        mem_total_mb = 0.0
+                        mem_pct = 0.0
+
                     try:
                         temp = pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU)
                     except Exception:
                         temp = None
+
                     gpus.append(
                         {
                             "index": idx,
                             "name": name,
-                            "utilization_percent": int(util.gpu),
-                            "memory_used_mb": round(mem.used / (1024 * 1024), 1),
-                            "memory_total_mb": round(mem.total / (1024 * 1024), 1),
-                            "memory_percent": round((mem.used / max(1, mem.total)) * 100.0, 1),
+                            "utilization_percent": util_pct,
+                            "memory_used_mb": mem_used_mb,
+                            "memory_total_mb": mem_total_mb,
+                            "memory_percent": mem_pct,
                             "temperature_c": temp,
                         }
                     )

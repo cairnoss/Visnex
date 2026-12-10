@@ -7,6 +7,9 @@ services:
         DEEPSTREAM_IMAGE: ${DEEPSTREAM_IMAGE:-nvcr.io/nvidia/deepstream:8.0-triton-multiarch}
     container_name: deepstream-studio
     restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    entrypoint: ["bash", "-c", "tr -d '\\r' < /app/scripts/entrypoint.sh | bash"]
     ports:
       - "${PORT:-8080}:8080"
       - "8554:8554"
@@ -14,6 +17,8 @@ services:
       ENGINE_MODE: ${ENGINE_MODE:-deepstream}
       DATA_DIR: /data
       DATABASE_URL: ${DATABASE_URL:-sqlite+aiosqlite:////data/db/deepstream_studio.db}
+      PYTHONPATH: /app:/opt/nvidia/deepstream/deepstream/sources/deepstream_python_apps/pyds/lib/python3.12/site-packages
+      DEV_RELOAD: ${DEV_RELOAD:-false}
       JWT_SECRET: ${JWT_SECRET:-change-this-jwt-secret-in-production-min-32-chars}
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
       DEFAULT_ADMIN_USER: ${DEFAULT_ADMIN_USER:-admin}

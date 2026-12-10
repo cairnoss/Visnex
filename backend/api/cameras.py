@@ -10,9 +10,18 @@ from PIL import Image, ImageDraw
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.api.deps import get_orchestrator, get_vault, record_audit
+from backend.api.deps import get_app_settings, get_orchestrator, get_vault, record_audit
 from backend.authentication.security import get_current_user, require_roles
-from backend.database.models import Camera, CameraGroup, CameraLogicAssignment, ROIConfig, User
+from backend.database.models import (
+    AIModel,
+    Camera,
+    CameraGroup,
+    CameraLogicAssignment,
+    Pipeline,
+    PipelineDeployment,
+    ROIConfig,
+    User,
+)
 from backend.database.session import get_db
 from backend.schemas.dto import CameraCreate, CameraGroupCreate, CameraUpdate, ROIUpdateRequest
 from engine.sources.rtsp import (
@@ -245,6 +254,126 @@ async def test_camera(
         "redacted_url": probe.redacted_url,
         "rtsp_status": probe.rtsp_status,
         "error": probe.error,
+    }
+
+
+@router.post("/{camera_id}/quick-deploy")
+async def quick_deploy_camera_ai(
+    camera_id: str,
+    request: Request,
+    user: User = Depends(require_roles("admin", "operator")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Create/update a single-camera DeepStream AI pipeline for this camera and deploy its worker."""
+    cam = (await db.execute(select(Camera).where(Camera.id == camera_id))).scalar_one_or_none()
+    if not cam:
+        raise HTTPException(status_code=404, detail="Camera not found.")
+
+    models = (await db.execute(select(AIModel))).scalars().all()
+    primary = next((m for m in models if m.role == "primary"), models[0] if models else None)
+    model_id = primary.id if primary else "deepstream_trafficcamnet"
+
+    pipeline_id = f"cam_ai_{cam.id[:8]}"
+    cfg = {
+        "schema_version": "1.0",
+        "pipeline_id": pipeline_id,
+        "name": f"AI Detection — {cam.name}",
+        "description": f"Auto-configured DeepStream AI pipeline for {cam.name}",
+        "settings": {
+            "gpu_id": 0,
+            "batch_size": 1,
+            "mux_width": cam.width or 1280,
+            "mux_height": cam.height or 720,
+            "restart_policy": "on-failure",
+            "max_queue_size": 32,
+            "backpressure_policy": "drop_oldest",
+        },
+        "nodes": [
+            {
+                "id": "cam_src",
+                "type": "rtsp_camera",
+                "label": cam.name,
+                "position": {"x": 60, "y": 140},
+                "config": {"camera_id": cam.id},
+            },
+            {
+                "id": "mux_1",
+                "type": "streammux",
+                "label": "Stream Mux",
+                "position": {"x": 280, "y": 140},
+                "config": {"batch_size": 1},
+            },
+            {
+                "id": "pgie_1",
+                "type": "object_detector",
+                "label": f"Detector ({model_id})",
+                "position": {"x": 510, "y": 140},
+                "config": {"model_id": model_id, "batch_size": 1, "interval": 0},
+            },
+            {
+                "id": "tracker_1",
+                "type": "tracker",
+                "label": "NvDCF Tracker",
+                "position": {"x": 740, "y": 140},
+                "config": {"tracker_type": "NvDCF", "tracker_width": 640, "tracker_height": 384},
+            },
+            {
+                "id": "preview_out",
+                "type": "live_preview",
+                "label": "Live Dual-Feed Preview",
+                "position": {"x": 980, "y": 140},
+                "config": {},
+            },
+        ],
+        "edges": [
+            {"id": "e1", "source": "cam_src", "target": "mux_1"},
+            {"id": "e2", "source": "mux_1", "target": "pgie_1"},
+            {"id": "e3", "source": "pgie_1", "target": "tracker_1"},
+            {"id": "e4", "source": "tracker_1", "target": "preview_out"},
+        ],
+    }
+
+    pl = (await db.execute(select(Pipeline).where(Pipeline.id == pipeline_id))).scalar_one_or_none()
+    if pl is None:
+        pl = Pipeline(
+            id=pipeline_id,
+            name=cfg["name"],
+            description=cfg["description"],
+            config_json=cfg,
+            is_template=False,
+            version=1,
+        )
+        db.add(pl)
+    else:
+        pl.name = cfg["name"]
+        pl.config_json = cfg
+        pl.version += 1
+
+    cam.assigned_pipeline_id = pipeline_id
+    settings = get_app_settings(request)
+    dep = PipelineDeployment(
+        pipeline_id=pipeline_id,
+        pipeline_version=pl.version,
+        config_snapshot_json=cfg,
+        status="starting",
+        runtime_mode=settings.engine_mode,
+        restart_policy="on-failure",
+    )
+    db.add(dep)
+    await record_audit(db, user=user, action="quick_deploy_camera", resource_type="camera", resource_id=cam.id)
+    await db.commit()
+
+    if hasattr(request.app.state, "direct_preview"):
+        request.app.state.direct_preview.stop_camera(cam.id)
+
+    orch = get_orchestrator(request)
+    managed = await orch.deploy_pipeline(pipeline_id, dep.id)
+    return {
+        "pipeline_id": pipeline_id,
+        "deployment_id": dep.id,
+        "worker_pid": managed.process.pid,
+        "model_id": model_id,
+        "runtime_mode": settings.engine_mode,
     }
 
 

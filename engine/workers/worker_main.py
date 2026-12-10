@@ -12,7 +12,6 @@ import json
 import logging
 import os
 import signal
-import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -20,17 +19,18 @@ from typing import Any, Optional
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Query, Response
 from fastapi.responses import JSONResponse
 
 from engine.events.bus import EventBus
+from engine.metadata.adapter import DeepStreamMetadataAdapter
 from engine.outputs.stream_hub import StreamHub
 from engine.pipeline.builder import DeepStreamPipelineBuilder
 from engine.pipeline.compiler import PipelineCompiler
 from engine.plugins.loader import PluginLoader
 from engine.plugins.runner import AsyncLogicDispatcher
 from engine.probes.manager import ProbeManager
-from engine.schemas import PipelineConfig
+from engine.schemas import AttachmentPoint, PipelineConfig
 from engine.workers.protocol import WorkerStartConfig
 from engine.workers.simulator import SimulationPipelineRunner
 from plugin_sdk.models import AnalyticsEvent, ROIRegion, VirtualLine
@@ -56,6 +56,9 @@ class WorkerRuntime:
         self.status = "starting"
         self.last_error: Optional[str] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._ds_fps: float = 0.0
+        self._ds_per_camera_fps: dict[str, float] = {}
+        self._ds_last_frame_ts: dict[str, float] = {}
 
     async def start(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -81,11 +84,12 @@ class WorkerRuntime:
             for ev in events:
                 if self.cfg.snapshot_dir:
                     snap_state = self.stream_hub.get_latest(ev.camera_id)
-                    if snap_state and snap_state.jpeg_bytes:
+                    snap_bytes = snap_state.get_jpeg("annotated") if snap_state else b""
+                    if snap_bytes:
                         snap_dir = Path(self.cfg.snapshot_dir)
                         snap_dir.mkdir(parents=True, exist_ok=True)
                         snap_path = snap_dir / f"{ev.event_id}.jpg"
-                        snap_path.write_bytes(snap_state.jpeg_bytes)
+                        snap_path.write_bytes(snap_bytes)
                         ev.snapshot_url = f"/api/v1/events/{ev.event_id}/snapshot"
                 self._loop.call_soon_threadsafe(self.event_bus.publish_nowait, ev)
 
@@ -170,8 +174,127 @@ class WorkerRuntime:
         self.ds_builder = DeepStreamPipelineBuilder(
             plan,
             on_error=lambda err, dbg: setattr(self, "last_error", f"{err} {dbg}"),
+            on_raw_frame=lambda cid, jpg, w, h: self.stream_hub.update_raw_frame(
+                cid, jpg, w, h, runtime_mode="deepstream", pipeline_id=self.cfg.pipeline_id
+            ),
+            on_annotated_frame=lambda cid, jpg, w, h: self.stream_hub.update_annotated_frame(
+                cid, jpg, w, h, runtime_mode="deepstream", pipeline_id=self.cfg.pipeline_id
+            ),
+            enable_preview_tap=True,
         )
         self.ds_builder.build()
+
+        labels: list[str] = []
+        for stage in plan.inference_stages:
+            if stage.labels:
+                labels = list(stage.labels)
+                break
+
+        adapter = DeepStreamMetadataAdapter(
+            pipeline_id=self.cfg.pipeline_id,
+            source_id_to_camera=self.ds_builder.source_id_to_camera,
+            labels=labels,
+            mux_width=plan.mux_width,
+            mux_height=plan.mux_height,
+        )
+        cam_spec_map = {c.camera_id: c for c in self.cfg.cameras}
+
+        # Attach internal metadata extractor probe on post_tracker (or post_inference/post_streammux)
+        meta_pad = (
+            self.ds_builder.get_attachment_pad(AttachmentPoint.POST_TRACKER.value)
+            or self.ds_builder.get_attachment_pad(AttachmentPoint.POST_INFERENCE.value)
+            or self.ds_builder.get_attachment_pad(AttachmentPoint.POST_STREAMMUX.value)
+        )
+        if meta_pad is not None:
+            from gi.repository import Gst  # type: ignore
+
+            def _meta_probe(_pad: Any, info: Any, _u_data: Any) -> Any:
+                buf = info.get_buffer()
+                if buf is None:
+                    return Gst.PadProbeReturn.OK
+                now_mono = time.monotonic()
+                batch = adapter.extract_from_gst_buffer(buf)
+                for frame_meta, objects in batch:
+                    prev_ts = self._ds_last_frame_ts.get(frame_meta.camera_id)
+                    self._ds_last_frame_ts[frame_meta.camera_id] = now_mono
+                    if prev_ts is not None:
+                        dt = max(1e-4, now_mono - prev_ts)
+                        inst = 1.0 / dt
+                        old = self._ds_per_camera_fps.get(frame_meta.camera_id, inst)
+                        fps_val = round(old * 0.85 + inst * 0.15, 2)
+                        self._ds_per_camera_fps[frame_meta.camera_id] = fps_val
+                        frame_meta.fps = fps_val
+                    if self._ds_per_camera_fps:
+                        self._ds_fps = round(sum(self._ds_per_camera_fps.values()), 2)
+
+                    if self.dispatcher:
+                        self.dispatcher.submit(frame_meta, objects)
+                        overlays = self.dispatcher.get_camera_overlays(frame_meta.camera_id)
+                    else:
+                        overlays = []
+
+                    cam_spec = cam_spec_map.get(frame_meta.camera_id)
+                    self.stream_hub.update_metadata(
+                        frame_meta.camera_id,
+                        frame_number=frame_meta.frame_number,
+                        fps=frame_meta.fps,
+                        timestamp_iso=frame_meta.timestamp.isoformat(),
+                        objects=[
+                            {
+                                "class_id": o.class_id,
+                                "label": o.label,
+                                "confidence": round(o.confidence, 3),
+                                "tracking_id": o.tracking_id,
+                                "bbox": [
+                                    round(o.bbox.norm_left, 4),
+                                    round(o.bbox.norm_top, 4),
+                                    round(o.bbox.norm_width, 4),
+                                    round(o.bbox.norm_height, 4),
+                                ],
+                            }
+                            for o in objects
+                        ],
+                        overlays=[
+                            {
+                                "kind": ov.kind,
+                                "color": ov.color,
+                                "text": ov.text,
+                                "points": ov.points,
+                                "rect": ov.rect,
+                                "position": ov.position,
+                            }
+                            for ov in overlays
+                        ],
+                        rois=cam_spec.rois if cam_spec else [],
+                        lines=cam_spec.lines if cam_spec else [],
+                        runtime_mode="deepstream",
+                        pipeline_id=self.cfg.pipeline_id,
+                    )
+                return Gst.PadProbeReturn.OK
+
+            meta_pad.add_probe(Gst.PadProbeType.BUFFER, _meta_probe, None)
+
+        # Pre-OSD probe so logic module overlays are rendered onto video by nvdsosd
+        pre_osd_pad = self.ds_builder.get_attachment_pad(AttachmentPoint.PRE_OSD.value)
+        if pre_osd_pad is not None:
+            from gi.repository import Gst  # type: ignore
+
+            cam_to_sid = {cid: sid for sid, cid in self.ds_builder.source_id_to_camera.items()}
+
+            def _pre_osd_probe(_pad: Any, info: Any, _u_data: Any) -> Any:
+                buf = info.get_buffer()
+                if buf is not None and self.dispatcher:
+                    ov_map = {}
+                    for cid, sid in cam_to_sid.items():
+                        ovs = self.dispatcher.get_camera_overlays(cid)
+                        if ovs:
+                            ov_map[sid] = ovs
+                    if ov_map:
+                        adapter.apply_overlays_to_gst_buffer(buf, ov_map)
+                return Gst.PadProbeReturn.OK
+
+            pre_osd_pad.add_probe(Gst.PadProbeType.BUFFER, _pre_osd_probe, None)
+
         # Attach Mode B probes if approved
         for cam in self.cfg.cameras:
             for lspec in cam.logic_modules:
@@ -203,8 +326,8 @@ class WorkerRuntime:
         self.status = "stopped"
 
     def get_metrics(self) -> dict[str, Any]:
-        fps = self.simulator.current_fps if self.simulator else 0.0
-        per_cam = self.simulator.per_camera_fps if self.simulator else {}
+        fps = self.simulator.current_fps if self.simulator else self._ds_fps
+        per_cam = self.simulator.per_camera_fps if self.simulator else dict(self._ds_per_camera_fps)
         return {
             "deployment_id": self.cfg.deployment_id,
             "pipeline_id": self.cfg.pipeline_id,
@@ -240,28 +363,70 @@ def build_worker_app(runtime: WorkerRuntime) -> FastAPI:
     async def metrics():
         return runtime.get_metrics()
 
+    @app.get("/cameras")
+    async def list_cameras():
+        cam_names = {c.camera_id: c.name for c in runtime.cfg.cameras}
+        items = []
+        for cam_id in runtime.stream_hub.list_cameras():
+            st = runtime.stream_hub.get_latest(cam_id)
+            if not st:
+                continue
+            items.append(
+                {
+                    "camera_id": st.camera_id,
+                    "name": cam_names.get(st.camera_id, st.camera_id),
+                    "pipeline_id": st.pipeline_id or runtime.cfg.pipeline_id,
+                    "fps": st.fps,
+                    "frame_number": st.frame_number,
+                    "runtime_mode": st.runtime_mode,
+                    "has_raw": bool(st.raw_jpeg_bytes),
+                    "has_annotated": bool(st.annotated_jpeg_bytes or st.jpeg_bytes),
+                }
+            )
+        return items
+
     @app.get("/cameras/{camera_id}/frame.jpg")
-    async def latest_frame(camera_id: str):
+    async def latest_frame(camera_id: str, feed: str = Query("annotated")):
         state = runtime.stream_hub.get_latest(camera_id)
-        if not state or not state.jpeg_bytes:
+        if not state:
             raise HTTPException(status_code=404, detail="No frame available")
-        return Response(content=state.jpeg_bytes, media_type="image/jpeg")
+        content = state.get_jpeg(feed)
+        if not content:
+            raise HTTPException(status_code=404, detail="No frame available")
+        return Response(content=content, media_type="image/jpeg")
 
     @app.get("/cameras/{camera_id}/state")
     async def latest_state(camera_id: str):
         state = runtime.stream_hub.get_latest(camera_id)
         if not state:
-            return JSONResponse({"camera_id": camera_id, "objects": [], "overlays": [], "fps": 0.0})
+            return JSONResponse(
+                {
+                    "camera_id": camera_id,
+                    "pipeline_id": runtime.cfg.pipeline_id,
+                    "objects": [],
+                    "overlays": [],
+                    "rois": [],
+                    "lines": [],
+                    "fps": 0.0,
+                    "has_raw": False,
+                    "has_annotated": False,
+                }
+            )
         return {
             "camera_id": state.camera_id,
+            "pipeline_id": state.pipeline_id or runtime.cfg.pipeline_id,
             "frame_number": state.frame_number,
             "fps": state.fps,
             "width": state.width,
             "height": state.height,
             "timestamp": state.timestamp_iso,
             "runtime_mode": state.runtime_mode,
+            "has_raw": bool(state.raw_jpeg_bytes),
+            "has_annotated": bool(state.annotated_jpeg_bytes or state.jpeg_bytes),
             "objects": state.objects,
             "overlays": state.overlays,
+            "rois": state.rois,
+            "lines": state.lines,
         }
 
     @app.post("/logic/config")

@@ -18,6 +18,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     DATA_DIR=/data \
     DATABASE_URL=sqlite+aiosqlite:////data/db/deepstream_studio.db \
     PORT=8080 \
+    PYTHONPATH=/app:/opt/nvidia/deepstream/deepstream/sources/deepstream_python_apps/pyds/lib/python3.12/site-packages \
     GST_PLUGIN_PATH=/data/plugins/native:/opt/nvidia/deepstream/deepstream/lib/gst-plugins
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

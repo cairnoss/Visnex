@@ -15,6 +15,11 @@ import {
   useNodesState,
 } from "@xyflow/react";
 import { Badge, Button } from "../components/ui/Primitives";
+import {
+  NodeConfigInspector,
+  PipelineBuilderResources,
+  summarizeNodeConfig,
+} from "./NodeConfigInspector";
 
 export const NODE_LIBRARY = [
   { group: "Input", type: "rtsp_camera", label: "RTSP Camera" },
@@ -90,19 +95,25 @@ export interface PipelineGraphPayload {
 
 interface Props {
   initialPipeline: PipelineGraphPayload;
+  resources?: PipelineBuilderResources;
   onValidate: (cfg: PipelineGraphPayload) => Promise<{ valid: boolean; errors: string[]; warnings: string[] }>;
   onSave: (cfg: PipelineGraphPayload) => Promise<void>;
   onDeploy: (cfg: PipelineGraphPayload) => Promise<void>;
 }
 
-export const PipelineCanvas: React.FC<Props> = ({ initialPipeline, onValidate, onSave, onDeploy }) => {
+export const PipelineCanvas: React.FC<Props> = ({ initialPipeline, resources, onValidate, onSave, onDeploy }) => {
   const [pipelineName, setPipelineName] = useState(initialPipeline.name);
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>(
     initialPipeline.nodes.map((n) => ({
       id: n.id,
       type: "dsNode",
       position: n.position || { x: 100, y: 100 },
-      data: { label: n.label || n.type, nodeType: n.type, config: n.config || {} },
+      data: {
+        label: n.label || n.type,
+        nodeType: n.type,
+        config: n.config || {},
+        subtitle: summarizeNodeConfig(n.type, n.config || {}, resources),
+      },
     }))
   );
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>(
@@ -224,13 +235,16 @@ export const PipelineCanvas: React.FC<Props> = ({ initialPipeline, onValidate, o
           </ReactFlow>
         </div>
 
-        <aside className="lg:col-span-3 rounded-lg border border-[#243040] bg-[#131a22] p-3 space-y-3">
+        <aside className="lg:col-span-3 rounded-lg border border-[#243040] bg-[#131a22] p-3 space-y-3 max-h-[540px] overflow-y-auto">
           <div className="text-xs font-semibold uppercase tracking-wider text-[#93a1b3]">Node Inspector</div>
           {!selectedNode ? (
             <p className="text-xs text-[#93a1b3]">Select a node on the canvas to configure its properties.</p>
           ) : (
             <div className="space-y-2.5">
-              <div className="font-mono text-xs text-[#76b900]">ID: {selectedNode.id}</div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="font-mono text-xs text-[#76b900]">ID: {selectedNode.id}</div>
+                <Badge tone="blue">{String(selectedNode.data.nodeType || "")}</Badge>
+              </div>
               <div>
                 <label className="mb-1 block text-xs text-[#cbd5e1]">Label</label>
                 <input
@@ -245,24 +259,29 @@ export const PipelineCanvas: React.FC<Props> = ({ initialPipeline, onValidate, o
                   className="w-full rounded border border-[#2d3b4e] bg-[#0b0f14] px-2.5 py-1 text-xs text-[#e6edf3]"
                 />
               </div>
-              <div>
-                <label className="mb-1 block text-xs text-[#cbd5e1]">Config JSON</label>
-                <textarea
-                  rows={8}
-                  value={JSON.stringify(selectedNode.data.config || {}, null, 2)}
-                  onChange={(e) => {
-                    try {
-                      const parsed = JSON.parse(e.target.value);
-                      setNodes((nds) =>
-                        nds.map((n) => (n.id === selectedNode.id ? { ...n, data: { ...n.data, config: parsed } } : n))
-                      );
-                    } catch {
-                      // ignore incomplete JSON while typing
-                    }
-                  }}
-                  className="w-full rounded border border-[#2d3b4e] bg-[#0b0f14] p-2 font-mono text-xs text-[#e6edf3]"
-                />
-              </div>
+              <NodeConfigInspector
+                nodeId={selectedNode.id}
+                nodeType={String(selectedNode.data.nodeType || "")}
+                config={(selectedNode.data.config as Record<string, unknown>) || {}}
+                resources={resources}
+                onChange={(nextCfg) => {
+                  const nType = String(selectedNode.data.nodeType || "");
+                  setNodes((nds) =>
+                    nds.map((n) =>
+                      n.id === selectedNode.id
+                        ? {
+                            ...n,
+                            data: {
+                              ...n.data,
+                              config: nextCfg,
+                              subtitle: summarizeNodeConfig(nType, nextCfg, resources),
+                            },
+                          }
+                        : n
+                    )
+                  );
+                }}
+              />
               <Button
                 size="sm"
                 variant="danger"

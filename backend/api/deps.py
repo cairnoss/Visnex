@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.authentication.secrets import CredentialVault
 from backend.config import Settings
 from backend.database.models import AuditLog, User
+from backend.services.engine_builder import TensorRTBuildManager
 from backend.services.log_hub import LogHub
 from backend.services.monitoring import TelemetryCollector
 from backend.services.orchestrator import PipelineOrchestrator
@@ -32,6 +33,10 @@ def get_telemetry(request: Request) -> TelemetryCollector:
 
 def get_orchestrator(request: Request) -> PipelineOrchestrator:
     return request.app.state.orchestrator
+
+
+def get_engine_builder(request: Request) -> TensorRTBuildManager:
+    return request.app.state.engine_builder
 
 
 async def record_audit(

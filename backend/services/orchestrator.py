@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import socket
 import sys
@@ -235,6 +236,15 @@ class PipelineOrchestrator:
                 "engine_path": mv.engine_path if mv else "",
             }
 
+        # Fallback: if pipeline references a placeholder model_id not yet uploaded, map to first primary model
+        primary_fallback = next((mid for mid, info in model_registry.items() if info.get("role") == "primary"), None)
+        if primary_fallback:
+            for n in nodes:
+                if n.get("type") in {"object_detector", "segmentation"}:
+                    mid = str(n.get("config", {}).get("model_id") or "")
+                    if mid and mid not in model_registry:
+                        model_registry[mid] = dict(model_registry[primary_fallback])
+
         destinations = []
         for d in dests_db:
             cfg = dict(d.config_json or {})
@@ -300,6 +310,8 @@ class PipelineOrchestrator:
             restart_count=restart_count,
         )
         self.workers[pipeline_id] = managed
+        asyncio.create_task(self._drain_pipe(proc.stdout, pipeline_id, "INFO"))
+        asyncio.create_task(self._drain_pipe(proc.stderr, pipeline_id, "WARNING"))
 
         async with factory() as db:
             dep = (await db.execute(select(PipelineDeployment).where(PipelineDeployment.id == deployment_id))).scalar_one()
@@ -351,6 +363,22 @@ class PipelineOrchestrator:
 
         self.log_hub.emit("INFO", f"Stopped pipeline worker '{pipeline_id}'", source="orchestrator", pipeline_id=pipeline_id)
 
+    async def _drain_pipe(
+        self, stream: Optional[asyncio.StreamReader], pipeline_id: str, level: str
+    ) -> None:
+        if stream is None:
+            return
+        while True:
+            try:
+                line = await stream.readline()
+            except Exception:
+                break
+            if not line:
+                break
+            msg = line.decode("utf-8", errors="replace").strip()
+            if msg:
+                self.log_hub.emit(level, msg, source=f"worker:{pipeline_id}", pipeline_id=pipeline_id)
+
     async def hot_reload_logic(self, camera_id: str, logic_id: str, parameters: dict[str, Any], enabled: bool) -> None:
         for worker in list(self.workers.values()):
             try:
@@ -367,11 +395,14 @@ class PipelineOrchestrator:
             except Exception:
                 pass
 
-    async def fetch_camera_frame(self, camera_id: str) -> Optional[bytes]:
+    async def fetch_camera_frame(self, camera_id: str, feed: str = "annotated") -> Optional[bytes]:
         for worker in list(self.workers.values()):
             try:
                 async with httpx.AsyncClient(timeout=1.5) as client:
-                    resp = await client.get(f"http://127.0.0.1:{worker.control_port}/cameras/{camera_id}/frame.jpg")
+                    resp = await client.get(
+                        f"http://127.0.0.1:{worker.control_port}/cameras/{camera_id}/frame.jpg",
+                        params={"feed": feed},
+                    )
                     if resp.status_code == 200:
                         return resp.content
             except Exception:
@@ -388,6 +419,52 @@ class PipelineOrchestrator:
             except Exception:
                 continue
         return None
+
+    async def fetch_camera_dual_payload(self, camera_id: str, feed: str = "both") -> Optional[dict[str, Any]]:
+        """Fetch live state and requested JPEG feed(s) (raw, annotated, or both) from the active worker."""
+        for worker in list(self.workers.values()):
+            try:
+                async with httpx.AsyncClient(timeout=1.5) as client:
+                    st_resp = await client.get(f"http://127.0.0.1:{worker.control_port}/cameras/{camera_id}/state")
+                    if st_resp.status_code != 200:
+                        continue
+                    state = st_resp.json()
+                    if not state.get("has_annotated") and not state.get("has_raw"):
+                        continue
+
+                    if feed in {"annotated", "both"} and state.get("has_annotated"):
+                        ann = await client.get(
+                            f"http://127.0.0.1:{worker.control_port}/cameras/{camera_id}/frame.jpg",
+                            params={"feed": "annotated"},
+                        )
+                        if ann.status_code == 200:
+                            state["frame_b64"] = base64.b64encode(ann.content).decode("ascii")
+
+                    if feed in {"raw", "both"} and state.get("has_raw"):
+                        raw = await client.get(
+                            f"http://127.0.0.1:{worker.control_port}/cameras/{camera_id}/frame.jpg",
+                            params={"feed": "raw"},
+                        )
+                        if raw.status_code == 200:
+                            state["raw_frame_b64"] = base64.b64encode(raw.content).decode("ascii")
+
+                    if state.get("frame_b64") or state.get("raw_frame_b64"):
+                        return state
+            except Exception:
+                continue
+        return None
+
+    async def list_active_streams(self) -> list[dict[str, Any]]:
+        streams: list[dict[str, Any]] = []
+        for worker in list(self.workers.values()):
+            try:
+                async with httpx.AsyncClient(timeout=1.5) as client:
+                    resp = await client.get(f"http://127.0.0.1:{worker.control_port}/cameras")
+                    if resp.status_code == 200:
+                        streams.extend(resp.json())
+            except Exception:
+                continue
+        return streams
 
     def get_all_worker_metrics(self) -> list[dict[str, Any]]:
         out = []

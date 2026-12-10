@@ -11,7 +11,7 @@ import yaml
 
 from backend.authentication.security import hash_password
 from backend.config import Settings
-from backend.database.models import LogicModule, LogicVersion, Pipeline, SystemSetting, User
+from backend.database.models import AIModel, LogicModule, LogicVersion, ModelVersion, Pipeline, SystemSetting, User
 from backend.database.session import get_session_factory
 from engine.plugins.loader import PluginLoader
 
@@ -120,5 +120,72 @@ async def bootstrap_platform(settings: Settings) -> None:
                             version=1,
                         )
                     )
+
+        # 5. Auto-register built-in NVIDIA DeepStream TrafficCamNet model if present in container
+        ds_onnx = Path("/opt/nvidia/deepstream/deepstream/samples/models/Primary_Detector/resnet18_trafficcamnet_pruned.onnx")
+        ds_labels = Path("/opt/nvidia/deepstream/deepstream/samples/models/Primary_Detector/labels.txt")
+        ds_calib = Path("/opt/nvidia/deepstream/deepstream/samples/models/Primary_Detector/cal_trt.bin")
+        if ds_onnx.exists() and ds_labels.exists():
+            builtin_cfg_path = settings.configs_dir / "builtin_trafficcamnet.txt"
+            builtin_engine_path = settings.engines_dir / "resnet18_trafficcamnet_pruned_b1_fp16.engine"
+            labels_list = [ln.strip() for ln in ds_labels.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            cfg_text = "\n".join(
+                [
+                    "[property]",
+                    "gpu-id=0",
+                    "net-scale-factor=0.00392156862745098",
+                    f"onnx-file={ds_onnx}",
+                    f"model-engine-file={builtin_engine_path}",
+                    f"labelfile-path={ds_labels}",
+                    f"int8-calib-file={ds_calib}",
+                    "batch-size=1",
+                    "process-mode=1",
+                    "model-color-format=0",
+                    "network-mode=2",
+                    f"num-detected-classes={max(1, len(labels_list))}",
+                    "interval=0",
+                    "gie-unique-id=1",
+                    "cluster-mode=2",
+                    "",
+                    "[class-attrs-all]",
+                    "topk=20",
+                    "nms-iou-threshold=0.5",
+                    "pre-cluster-threshold=0.25",
+                    "",
+                ]
+            )
+            builtin_cfg_path.write_text(cfg_text, encoding="utf-8")
+
+            existing_model = (
+                await db.execute(select(AIModel).where(AIModel.name == "deepstream_trafficcamnet"))
+            ).scalar_one_or_none()
+            if existing_model is None:
+                model_id = "deepstream_trafficcamnet"
+                db.add(
+                    AIModel(
+                        id=model_id,
+                        name="deepstream_trafficcamnet",
+                        model_type="detection",
+                        role="primary",
+                        framework="onnx",
+                        active_version="1.0.0",
+                        labels_json=labels_list,
+                        config_json={"builtin": True, "precision": "fp16"},
+                    )
+                )
+                db.add(
+                    ModelVersion(
+                        model_id=model_id,
+                        version="1.0.0",
+                        onnx_path=str(ds_onnx),
+                        engine_path=str(builtin_engine_path),
+                        config_path=str(builtin_cfg_path.resolve()),
+                        labels_path=str(ds_labels),
+                        precision="fp16",
+                        validation_status="valid",
+                        engine_build_status="ready" if builtin_engine_path.exists() else "auto_on_first_run",
+                        metadata_json={"builtin": True},
+                    )
+                )
 
         await db.commit()
