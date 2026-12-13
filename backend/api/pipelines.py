@@ -74,6 +74,8 @@ async def update_pipeline(
     pl = (await db.execute(select(Pipeline).where(Pipeline.id == pipeline_id))).scalar_one_or_none()
     if not pl:
         raise HTTPException(status_code=404, detail="Pipeline not found.")
+    if pl.is_template:
+        raise HTTPException(status_code=409, detail="Create a copy before editing a template pipeline.")
     cfg = dict(body.config)
     cfg["pipeline_id"] = pipeline_id
     cfg["name"] = body.name

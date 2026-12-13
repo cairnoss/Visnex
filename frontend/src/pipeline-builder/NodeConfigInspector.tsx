@@ -3,7 +3,15 @@ import { ManifestForm, ManifestParamDef } from "../components/ManifestForm";
 import { Badge } from "../components/ui/Primitives";
 
 export interface PipelineBuilderResources {
-  cameras: Array<{ id: string; name: string; rtsp_url?: string }>;
+  cameras: Array<{
+    id: string;
+    name: string;
+    rtsp_url?: string;
+    width?: number;
+    height?: number;
+    expected_fps?: number;
+    transport_protocol?: string;
+  }>;
   models: Array<{ id: string; name: string; role: string; model_type: string }>;
   logicModules: Array<{
     id: string;
@@ -20,8 +28,10 @@ interface Props {
   nodeId: string;
   nodeType: string;
   config: Record<string, unknown>;
+  pipelineSettings?: Record<string, unknown>;
   resources?: PipelineBuilderResources;
   onChange: (nextConfig: Record<string, unknown>) => void;
+  onJsonValidityChange?: (valid: boolean) => void;
 }
 
 const ATTACHMENT_POINTS = [
@@ -39,6 +49,16 @@ const ATTACHMENT_POINTS = [
 const inputCls =
   "w-full rounded border border-[#2d3b4e] bg-[#0b0f14] px-2.5 py-1.5 text-xs text-[#e6edf3] focus:border-[#76b900] focus:outline-none";
 const labelCls = "mb-1 block text-[11px] font-medium text-[#cbd5e1]";
+
+const NODE_DEFAULTS: Record<string, Record<string, unknown>> = {
+  usb_camera: { device: "/dev/video0" },
+  object_detector: { interval: 0 },
+  classifier: { interval: 0 },
+  segmentation: { interval: 0 },
+  tracker: { tracker_type: "NvDCF", tracker_width: 640, tracker_height: 384 },
+  custom_logic: { attach_point: "post_tracker" },
+  custom_probe: { attach_point: "post_tracker" },
+};
 
 export function summarizeNodeConfig(
   nodeType: string,
@@ -84,8 +104,10 @@ export const NodeConfigInspector: React.FC<Props> = ({
   nodeId,
   nodeType,
   config,
+  pipelineSettings,
   resources,
   onChange,
+  onJsonValidityChange,
 }) => {
   const [mode, setMode] = useState<"selector" | "json">("selector");
   const [jsonDraft, setJsonDraft] = useState(() => JSON.stringify(config || {}, null, 2));
@@ -125,6 +147,35 @@ export const NodeConfigInspector: React.FC<Props> = ({
   const models = resources?.models || [];
   const logicModules = resources?.logicModules || [];
   const nativePlugins = resources?.nativePlugins || [];
+  const muxDefaults = {
+    width: pipelineSettings?.mux_width ?? 1280,
+    height: pipelineSettings?.mux_height ?? 720,
+  };
+  const configuredCamera = cameras.find((camera) => camera.id === config.camera_id);
+  let defaults = NODE_DEFAULTS[nodeType] ?? {};
+  let defaultValuesLabel = "Inherited Defaults";
+  if (nodeType === "streammux") {
+    defaults = {
+      ...muxDefaults,
+      batch_size: pipelineSettings?.batch_size ?? 1,
+      batched_push_timeout_us: pipelineSettings?.batched_push_timeout_us ?? 40000,
+      live_source: pipelineSettings?.live_source ?? true,
+    };
+    defaultValuesLabel = "Pipeline Stream Mux Settings";
+  } else if (nodeType === "rtsp_camera") {
+    defaults = {
+      width: configuredCamera?.width ?? muxDefaults.width,
+      height: configuredCamera?.height ?? muxDefaults.height,
+      expected_fps: configuredCamera?.expected_fps ?? 30,
+      transport_protocol: configuredCamera?.transport_protocol ?? "tcp",
+    };
+  } else if (nodeType === "live_preview") {
+    defaults = { enable_osd: pipelineSettings?.enable_osd ?? true, dual_feed: true, jpeg_quality: 75 };
+    defaultValuesLabel = "Runtime Preview Settings";
+  }
+  const inheritedDefaults = Object.fromEntries(
+    Object.entries(defaults).filter(([key]) => config[key] === undefined || defaultValuesLabel !== "Inherited Defaults")
+  );
 
   const renderNumberField = (key: string, label: string, placeholder: string, step = 1) => (
     <div>
@@ -143,8 +194,8 @@ export const NodeConfigInspector: React.FC<Props> = ({
             patchConfig({ [key]: undefined });
             return;
           }
-          const num = step < 1 ? parseFloat(raw) : parseInt(raw, 10);
-          patchConfig({ [key]: Number.isNaN(num) ? undefined : num });
+          const num = e.currentTarget.valueAsNumber;
+          if (Number.isFinite(num)) patchConfig({ [key]: num });
         }}
         className={inputCls}
       />
@@ -234,7 +285,8 @@ export const NodeConfigInspector: React.FC<Props> = ({
               ))}
             </select>
           </div>
-          {renderTextField("rtsp_url", "Override RTSP URL (optional)", "rtsp://host.docker.internal:554/test")}
+          {(!selectedCamId || hasUnknownCam) &&
+            renderTextField("rtsp_url", "RTSP URL", "rtsp://host.docker.internal:554/test")}
           <div className="grid grid-cols-2 gap-2">
             {renderNumberField("width", "Width", "1280")}
             {renderNumberField("height", "Height", "720")}
@@ -330,7 +382,6 @@ export const NodeConfigInspector: React.FC<Props> = ({
 
     if (nodeType === "object_detector" || nodeType === "classifier" || nodeType === "segmentation") {
       const selectedModelId = String(config.model_id ?? "");
-      const hasUnknownModel = Boolean(selectedModelId && !models.some((m) => m.id === selectedModelId));
       const preferredModels =
         nodeType === "classifier"
           ? models.filter((m) => m.role === "secondary" || m.model_type === "classification")
@@ -338,6 +389,8 @@ export const NodeConfigInspector: React.FC<Props> = ({
             ? models.filter((m) => m.model_type === "segmentation")
             : models.filter((m) => m.role === "primary" || m.model_type === "detection");
       const orderedModels = preferredModels.length > 0 ? preferredModels : models;
+      const currentModel = models.find((m) => m.id === selectedModelId);
+      const showCurrentModel = selectedModelId && !orderedModels.some((m) => m.id === selectedModelId);
 
       return (
         <div className="space-y-2.5">
@@ -352,7 +405,7 @@ export const NodeConfigInspector: React.FC<Props> = ({
               className={inputCls}
             >
               <option value="">-- Select registered AI model --</option>
-              {hasUnknownModel && <option value={selectedModelId}>{selectedModelId} (Current)</option>}
+              {showCurrentModel && <option value={selectedModelId}>{currentModel?.name ?? selectedModelId} (Current)</option>}
               {orderedModels.map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.name} ({m.role} • {m.model_type})
@@ -454,6 +507,7 @@ export const NodeConfigInspector: React.FC<Props> = ({
                   logic_id: e.target.value,
                   probe_id: undefined,
                   attach_point: chosen?.attach_point || config.attach_point || "post_tracker",
+                  parameters: e.target.value === selectedLogicId ? config.parameters : undefined,
                 });
               }}
               className={inputCls}
@@ -571,7 +625,7 @@ export const NodeConfigInspector: React.FC<Props> = ({
         <div className="space-y-2.5">
           {renderCheckboxField("enable_osd", "Enable On-Screen Display (OSD)", true)}
           {renderCheckboxField("dual_feed", "Stream Dual Raw + AI Feeds", true)}
-          {renderNumberField("jpeg_quality", "JPEG Quality (1-100)", "80")}
+          {renderNumberField("jpeg_quality", "JPEG Quality (1-100)", "75")}
         </div>
       );
     }
@@ -700,7 +754,11 @@ export const NodeConfigInspector: React.FC<Props> = ({
         <div className="flex rounded border border-[#2d3b4e] bg-[#0b0f14] p-0.5 text-[11px]">
           <button
             type="button"
-            onClick={() => setMode("selector")}
+            onClick={() => {
+              setMode("selector");
+              onJsonValidityChange?.(true);
+            }}
+            disabled={Boolean(jsonError)}
             className={`rounded px-2 py-0.5 cursor-pointer ${
               mode === "selector" ? "bg-[#76b900] font-semibold text-[#0b0f14]" : "text-[#cbd5e1] hover:bg-[#19222d]"
             }`}
@@ -739,6 +797,7 @@ export const NodeConfigInspector: React.FC<Props> = ({
           <textarea
             id={`node-${nodeId}-json`}
             rows={9}
+            aria-invalid={Boolean(jsonError)}
             value={jsonDraft}
             onChange={(e) => {
               const raw = e.target.value;
@@ -747,20 +806,42 @@ export const NodeConfigInspector: React.FC<Props> = ({
                 const parsed = JSON.parse(raw);
                 if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
                   setJsonError("Config JSON must be a JSON object ({ ... }).");
+                  onJsonValidityChange?.(false);
                   return;
                 }
                 setJsonError(null);
+                onJsonValidityChange?.(true);
                 onChange(parsed as Record<string, unknown>);
               } catch (err) {
                 setJsonError(err instanceof Error ? err.message : "Invalid JSON syntax");
+                onJsonValidityChange?.(false);
               }
             }}
             className="w-full rounded border border-[#2d3b4e] bg-[#0b0f14] p-2 font-mono text-xs text-[#e6edf3]"
           />
           {jsonError && (
-            <p role="alert" className="text-[11px] text-[#fca5a5]">
-              {jsonError}
-            </p>
+            <>
+              <p role="alert" className="text-[11px] text-[#fca5a5]">{jsonError}</p>
+              <button
+                type="button"
+                className="cursor-pointer text-xs text-[#cbd5e1] underline"
+                onClick={() => {
+                  setJsonDraft(JSON.stringify(config, null, 2));
+                  setJsonError(null);
+                  onJsonValidityChange?.(true);
+                }}
+              >
+                Discard invalid JSON
+              </button>
+            </>
+          )}
+          {Object.keys(inheritedDefaults).length > 0 && (
+            <div className="space-y-1">
+              <p className={labelCls}>{defaultValuesLabel}</p>
+              <pre className="max-h-40 overflow-auto rounded border border-[#243040] bg-[#0b0f14] p-2 font-mono text-[11px] text-[#9ee81f]">
+                {JSON.stringify(inheritedDefaults, null, 2)}
+              </pre>
+            </div>
           )}
         </div>
       )}

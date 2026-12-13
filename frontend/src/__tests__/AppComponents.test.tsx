@@ -9,6 +9,8 @@ import { RoiCanvasEditor } from "../roi-editor/RoiCanvasEditor";
 import { DeploymentsPage } from "../pages/Deployments";
 import { NodeConfigInspector } from "../pipeline-builder/NodeConfigInspector";
 import { PipelineBuilderPage } from "../pages/PipelineBuilder";
+import { CamerasPage } from "../pages/Cameras";
+import { LiveMonitoringPage } from "../pages/LiveMonitoring";
 import { UserGuidePage } from "../pages/UserGuide";
 import App from "../App";
 
@@ -162,7 +164,7 @@ describe("CameraFeedViewer", () => {
     vi.stubGlobal("WebSocket", MockWebSocket);
     vi.stubGlobal("fetch", fetchMock);
 
-    render(<CameraFeedViewer cameraId="cam_01" cameraName="Gate Cam" />);
+    const { container } = render(<CameraFeedViewer cameraId="cam_01" cameraName="Gate Cam" />);
     expect(lastSocket).not.toBeNull();
 
     act(() => {
@@ -172,6 +174,8 @@ describe("CameraFeedViewer", () => {
           pipeline_id: "pl_1",
           frame_number: 12,
           fps: 15.2,
+          width: 640,
+          height: 720,
           runtime_mode: "simulation",
           raw_frame_b64: "AAAA",
           frame_b64: "BBBB",
@@ -184,6 +188,9 @@ describe("CameraFeedViewer", () => {
 
     expect(screen.getByAltText("Raw live feed for Gate Cam")).toBeInTheDocument();
     expect(screen.getByAltText("AI detection output for Gate Cam")).toBeInTheDocument();
+    const overlay = container.querySelector('svg[viewBox="0 0 0.8888888888888888 1"]');
+    expect(overlay).toHaveAttribute("preserveAspectRatio", "xMidYMid meet");
+    expect(overlay?.querySelector("svg[overflow=hidden] rect")).toBeInTheDocument();
     expect(screen.getByText("person: 1")).toBeInTheDocument();
     expect(screen.getByText("Stop AI Detection")).toBeInTheDocument();
 
@@ -275,7 +282,131 @@ describe("DeploymentsPage", () => {
   });
 });
 
+describe("CamerasPage", () => {
+  it("offers Run AI when the camera only has a visual pipeline stream", async () => {
+    const responses: Record<string, unknown> = {
+      "/api/v1/cameras": [{ id: "cam", name: "Gate", enabled: true, assigned_pipeline_id: "camera-ai" }],
+      "/api/v1/streams/active": [{ camera_id: "cam", pipeline_id: "visual" }],
+      "/api/v1/deployments": [{ pipeline_id: "visual", status: "running" }],
+    };
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(responses[url] ?? []))));
+    try {
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <CamerasPage />
+        </QueryClientProvider>
+      );
+      expect(await screen.findByText("Pipeline Active")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Run AI" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Stop AI Detection" })).not.toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("LiveMonitoringPage", () => {
+  it("opens separate worker streams for the same camera in pipeline and assigned logic outputs", async () => {
+    const connected = vi.fn();
+    vi.stubGlobal("WebSocket", class {
+      constructor(url: string) {
+        connected(new URL(url).searchParams.get("pipeline_id"));
+      }
+      close() {}
+    });
+    const responses: Record<string, unknown> = {
+      "/api/v1/cameras": [{ id: "cam", name: "Gate", enabled: true, assigned_pipeline_id: "camera-ai" }],
+      "/api/v1/streams/active": ["camera-ai", "pipeline-a", "pipeline-b"].map((pipeline_id) =>
+        ({ camera_id: "cam", name: "Gate", pipeline_id })
+      ),
+      "/api/v1/pipelines": [{ id: "pipeline-a", name: "Pipeline A" }, { id: "pipeline-b", name: "Pipeline B" }],
+    };
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(responses[url]))));
+    try {
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <LiveMonitoringPage />
+        </QueryClientProvider>
+      );
+      expect(await screen.findByRole("heading", { name: "Pipeline A" })).toBeInTheDocument();
+      expect(await screen.findByRole("heading", { name: "Pipeline B" })).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "Camera Feeds & Assigned Logic" })).toBeInTheDocument();
+      expect(connected).toHaveBeenCalledWith("camera-ai");
+      expect(connected).toHaveBeenCalledWith("pipeline-a");
+      expect(connected).toHaveBeenCalledWith("pipeline-b");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe("PipelineBuilderPage", () => {
+  it("creates an editable copy on the first template edit and saves later edits to that copy", async () => {
+    const template = {
+      id: "base",
+      name: "Base",
+      is_template: true,
+      config: {
+        pipeline_id: "base", name: "Base",
+        nodes: [
+          { id: "north", type: "rtsp_camera", label: "North", config: {} },
+          { id: "south", type: "rtsp_camera", label: "South", config: {} },
+          { id: "mux", type: "streammux", label: "Mux", config: {} },
+        ],
+        edges: [
+          { id: "north-mux", source: "north", target: "mux" },
+          { id: "south-mux", source: "south", target: "mux" },
+        ],
+      },
+    };
+    let pipelines = [template];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/v1/pipelines" && init?.method === "POST") {
+        const { name, config } = JSON.parse(String(init.body));
+        const copy = { id: "copy", name, is_template: false, config: { ...config, name, pipeline_id: "copy" } };
+        pipelines = [template, copy];
+        return new Response(JSON.stringify(copy));
+      }
+      if (url === "/api/v1/pipelines/copy" && init?.method === "PUT") {
+        return new Response("{}");
+      }
+      return new Response(JSON.stringify(url === "/api/v1/pipelines" ? pipelines : []));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("ResizeObserver", class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+
+    try {
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <PipelineBuilderPage />
+        </QueryClientProvider>
+      );
+      const name = await screen.findByLabelText("Pipeline name");
+      expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+      fireEvent.change(name, { target: { value: "Modified" } });
+      await screen.findByText("Created pipeline 'Modified' from template 'Base'.");
+      expect(screen.getByLabelText("Select pipeline")).toHaveValue("copy");
+      const copyRequest = fetchMock.mock.calls.find(([, init]) => init?.method === "POST")?.[1];
+      expect(JSON.parse(String(copyRequest?.body)).config.nodes.map((node: { position: unknown }) => node.position))
+        .toEqual([{ x: 40, y: 80 }, { x: 40, y: 240 }, { x: 340, y: 160 }]);
+      fireEvent.change(name, { target: { value: "Final name" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save Pipeline" }));
+      await screen.findByText("Saved pipeline 'Final name'.");
+      expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+      expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "PUT").map(([url]) => url))
+        .toEqual(["/api/v1/pipelines/copy"]);
+      fireEvent.change(screen.getByLabelText("Select pipeline"), { target: { value: "base" } });
+      expect(screen.getByLabelText("Pipeline name")).toHaveValue("Base");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("deletes the selected pipeline from the backend and refreshes list", async () => {
     class MockResizeObserver {
       observe() {}
@@ -340,7 +471,10 @@ describe("PipelineBuilderPage", () => {
 describe("NodeConfigInspector", () => {
   const resources = {
     cameras: [{ id: "cam_1", name: "Gate Cam" }],
-    models: [{ id: "deepstream_trafficcamnet", name: "TrafficCamNet", role: "primary", model_type: "detection" }],
+    models: [
+      { id: "deepstream_trafficcamnet", name: "TrafficCamNet", role: "primary", model_type: "detection" },
+      { id: "classifier", name: "Classifier", role: "secondary", model_type: "classification" },
+    ],
     logicModules: [],
     nativePlugins: [],
   };
@@ -360,14 +494,19 @@ describe("NodeConfigInspector", () => {
     };
 
     const { rerender } = render(<Wrapper nodeType="rtsp_camera" />);
+    expect(screen.getByLabelText("RTSP URL")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Registered Camera"), { target: { value: "cam_1" } });
+    expect(screen.queryByLabelText("RTSP URL")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByText("JSON"));
     const textarea = screen.getByLabelText("Config JSON") as HTMLTextAreaElement;
     expect(JSON.parse(textarea.value)).toEqual({ camera_id: "cam_1" });
+    expect(screen.getByText("Inherited Defaults")).toBeInTheDocument();
+    expect(screen.getByText(/"expected_fps": 30/)).toBeInTheDocument();
 
     fireEvent.change(textarea, { target: { value: "{ invalid json" } });
     expect(screen.getByRole("alert")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Selector" })).toBeDisabled();
 
     fireEvent.change(textarea, { target: { value: '{"camera_id":"cam_1","expected_fps":25}' } });
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -382,5 +521,9 @@ describe("NodeConfigInspector", () => {
     const detJson = JSON.parse((screen.getByLabelText("Config JSON") as HTMLTextAreaElement).value);
     expect(detJson.model_id).toBe("deepstream_trafficcamnet");
     expect(detJson.interval).toBe(2);
+
+    fireEvent.change(screen.getByLabelText("Config JSON"), { target: { value: '{"model_id":"classifier"}' } });
+    fireEvent.click(screen.getByText("Selector"));
+    expect(screen.getByLabelText("AI Model")).toHaveValue("classifier");
   });
 });

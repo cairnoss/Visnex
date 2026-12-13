@@ -153,7 +153,7 @@ class PipelineOrchestrator:
                     )
 
             cam_logic: list[WorkerLogicSpec] = []
-            for a in assigns_all:
+            for a in assigns_all if cam.assigned_pipeline_id == pipeline.id else ():
                 if a.camera_id != cam.id or not a.enabled:
                     continue
                 mod = modules.get(a.logic_id)
@@ -380,20 +380,24 @@ class PipelineOrchestrator:
                 self.log_hub.emit(level, msg, source=f"worker:{pipeline_id}", pipeline_id=pipeline_id)
 
     async def hot_reload_logic(self, camera_id: str, logic_id: str, parameters: dict[str, Any], enabled: bool) -> None:
-        for worker in list(self.workers.values()):
-            try:
-                async with httpx.AsyncClient(timeout=2.0) as client:
-                    await client.post(
-                        f"http://127.0.0.1:{worker.control_port}/logic/config",
-                        json={
-                            "camera_id": camera_id,
-                            "logic_id": logic_id,
-                            "parameters": parameters,
-                            "enabled": enabled,
-                        },
-                    )
-            except Exception:
-                pass
+        async with get_session_factory()() as db:
+            pipeline_id = await db.scalar(select(Camera.assigned_pipeline_id).where(Camera.id == camera_id))
+        worker = self.workers.get(pipeline_id) if pipeline_id else None
+        if worker is None:
+            return
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                await client.post(
+                    f"http://127.0.0.1:{worker.control_port}/logic/config",
+                    json={
+                        "camera_id": camera_id,
+                        "logic_id": logic_id,
+                        "parameters": parameters,
+                        "enabled": enabled,
+                    },
+                )
+        except Exception:
+            pass
 
     async def fetch_camera_frame(self, camera_id: str, feed: str = "annotated") -> Optional[bytes]:
         for worker in list(self.workers.values()):
@@ -420,9 +424,14 @@ class PipelineOrchestrator:
                 continue
         return None
 
-    async def fetch_camera_dual_payload(self, camera_id: str, feed: str = "both") -> Optional[dict[str, Any]]:
+    async def fetch_camera_dual_payload(
+        self, camera_id: str, feed: str = "both", *, pipeline_id: str | None = None
+    ) -> Optional[dict[str, Any]]:
         """Fetch live state and requested JPEG feed(s) (raw, annotated, or both) from the active worker."""
-        for worker in list(self.workers.values()):
+        workers = self.workers.copy()
+        if pipeline_id is not None:
+            workers = {pipeline_id: workers[pipeline_id]} if pipeline_id in workers else {}
+        for worker in workers.values():
             try:
                 async with httpx.AsyncClient(timeout=1.5) as client:
                     st_resp = await client.get(f"http://127.0.0.1:{worker.control_port}/cameras/{camera_id}/state")

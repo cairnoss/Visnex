@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   addEdge,
   Background,
@@ -89,25 +89,57 @@ export interface PipelineGraphPayload {
   name: string;
   description?: string;
   settings: Record<string, unknown>;
-  nodes: Array<{ id: string; type: string; label: string; position: { x: number; y: number }; config: Record<string, unknown> }>;
-  edges: Array<{ id: string; source: string; target: string }>;
+  nodes: Array<{ id: string; type: string; label: string; position?: { x: number; y: number }; config: Record<string, unknown> }>;
+  edges: Array<{ id: string; source: string; target: string; source_port?: string; target_port?: string }>;
+}
+
+function initialNodePositions({ nodes, edges }: PipelineGraphPayload) {
+  const stored = nodes.flatMap(({ position }) => position ? [position] : []);
+  const distinctPositions = new Set(stored.map(({ x, y }) => `${x},${y}`));
+  if (stored.length === nodes.length && (nodes.length < 2 || distinctPositions.size > 1)) {
+    return nodes.map(({ position }) => position ?? { x: 100, y: 100 });
+  }
+
+  const remaining = new Set(nodes.map(({ id }) => id));
+  const columns: string[][] = [];
+  while (remaining.size > 0) {
+    const blocked = new Set(edges.filter(({ source }) => remaining.has(source)).map(({ target }) => target));
+    const ready = [...remaining].filter((id) => !blocked.has(id));
+    const column = ready.length > 0 ? ready : [...remaining];
+    columns.push(column);
+    for (const id of column) remaining.delete(id);
+  }
+
+  const maxRows = Math.max(1, ...columns.map((column) => column.length));
+  const positions = new Map(columns.flatMap((column, col) =>
+    column.map((id, row) => [id, {
+      x: 40 + col * 300,
+      y: 80 + (row + (maxRows - column.length) / 2) * 160,
+    }] as const)
+  ));
+  return nodes.map(({ id }) => positions.get(id) ?? { x: 100, y: 100 });
 }
 
 interface Props {
   initialPipeline: PipelineGraphPayload;
   resources?: PipelineBuilderResources;
+  savingCopy?: boolean;
+  onFirstEdit?: (cfg: PipelineGraphPayload) => Promise<void>;
   onValidate: (cfg: PipelineGraphPayload) => Promise<{ valid: boolean; errors: string[]; warnings: string[] }>;
   onSave: (cfg: PipelineGraphPayload) => Promise<void>;
   onDeploy: (cfg: PipelineGraphPayload) => Promise<void>;
 }
 
-export const PipelineCanvas: React.FC<Props> = ({ initialPipeline, resources, onValidate, onSave, onDeploy }) => {
-  const [pipelineName, setPipelineName] = useState(initialPipeline.name);
+export const PipelineCanvas: React.FC<Props> = ({
+  initialPipeline, resources, savingCopy, onFirstEdit, onValidate, onSave, onDeploy,
+}) => {
+  const [editedName, setEditedName] = useState<string | null>(null);
+  const [positions] = useState(() => initialNodePositions(initialPipeline));
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>(
-    initialPipeline.nodes.map((n) => ({
+    initialPipeline.nodes.map((n, index) => ({
       id: n.id,
       type: "dsNode",
-      position: n.position || { x: 100, y: 100 },
+      position: positions[index],
       data: {
         label: n.label || n.type,
         nodeType: n.type,
@@ -117,10 +149,15 @@ export const PipelineCanvas: React.FC<Props> = ({ initialPipeline, resources, on
     }))
   );
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>(
-    initialPipeline.edges.map((e) => ({ id: e.id, source: e.source, target: e.target, animated: true }))
+    initialPipeline.edges.map(({ id, source, target, source_port, target_port }) => ({
+      id, source, target, animated: true, data: { source_port, target_port },
+    }))
   );
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [validation, setValidation] = useState<{ valid: boolean; errors: string[]; warnings: string[] } | null>(null);
+  const [invalidNodeId, setInvalidNodeId] = useState<string | null>(null);
+  const [actionPending, setActionPending] = useState(false);
+  const [actionError, setActionError] = useState("");
 
   const onConnect = useCallback(
     (params: Connection) => setEdges((eds) => addEdge({ ...params, animated: true }, eds)),
@@ -130,7 +167,7 @@ export const PipelineCanvas: React.FC<Props> = ({ initialPipeline, resources, on
   const toPayload = (): PipelineGraphPayload => ({
     schema_version: "1.0",
     pipeline_id: initialPipeline.pipeline_id,
-    name: pipelineName,
+    name: editedName ?? initialPipeline.name,
     description: initialPipeline.description || "",
     settings: initialPipeline.settings || { gpu_id: 0, batch_size: 1, restart_policy: "on-failure" },
     nodes: nodes.map((n) => ({
@@ -140,23 +177,56 @@ export const PipelineCanvas: React.FC<Props> = ({ initialPipeline, resources, on
       position: n.position,
       config: (n.data.config as Record<string, unknown>) || {},
     })),
-    edges: edges.map((e) => ({ id: e.id, source: e.source, target: e.target })),
+    edges: edges.map((e) => ({
+      id: e.id,
+      source: e.source,
+      target: e.target,
+      source_port: e.data?.source_port as string | undefined,
+      target_port: e.data?.target_port as string | undefined,
+    })),
   });
 
-  const addNode = (type: string, label: string) => {
-    const id = `${type}_${nodes.length + 1}`;
-    setNodes((nds) => [
-      ...nds,
-      {
-        id,
-        type: "dsNode",
-        position: { x: 140 + (nds.length % 4) * 180, y: 100 + Math.floor(nds.length / 4) * 90 },
-        data: { label, nodeType: type, config: {} },
-      },
-    ]);
+  const [initialGraph] = useState(() => JSON.stringify(toPayload()));
+  const triedCopy = useRef(false);
+  const selectedNode = nodes.find((n) => n.id === selectedNodeId);
+  const invalidJson = Boolean(selectedNode && invalidNodeId === selectedNode.id);
+  const actionDisabled = actionPending || savingCopy || invalidJson;
+
+  useEffect(() => {
+    if (!onFirstEdit || triedCopy.current || invalidJson || nodes.some((node) => node.dragging)) return;
+    const payload = toPayload();
+    if (JSON.stringify(payload) === initialGraph) return;
+    triedCopy.current = true;
+    void onFirstEdit(payload);
+  });
+
+  const runAction = async (action: () => Promise<void>) => {
+    setActionPending(true);
+    setActionError("");
+    try {
+      await action();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Pipeline action failed.");
+    } finally {
+      setActionPending(false);
+    }
   };
 
-  const selectedNode = nodes.find((n) => n.id === selectedNodeId);
+  const addNode = (type: string, label: string) => {
+    setNodes((nds) => {
+      let index = nds.length + 1;
+      while (nds.some((node) => node.id === `${type}_${index}`)) index++;
+      return [
+        ...nds,
+        {
+          id: `${type}_${index}`,
+          type: "dsNode",
+          position: { x: 140 + (nds.length % 4) * 180, y: 100 + Math.floor(nds.length / 4) * 90 },
+          data: { label, nodeType: type, config: {} },
+        },
+      ];
+    });
+  };
 
   return (
     <div className="space-y-3">
@@ -164,26 +234,29 @@ export const PipelineCanvas: React.FC<Props> = ({ initialPipeline, resources, on
         <input
           type="text"
           aria-label="Pipeline name"
-          value={pipelineName}
-          onChange={(e) => setPipelineName(e.target.value)}
+          value={editedName ?? initialPipeline.name}
+          onChange={(e) => setEditedName(e.target.value)}
           className="rounded border border-[#2d3b4e] bg-[#0b0f14] px-3 py-1.5 text-sm font-semibold text-[#e6edf3]"
         />
         <div className="flex flex-wrap gap-2">
           <Button
             size="sm"
             variant="secondary"
-            onClick={async () => setValidation(await onValidate(toPayload()))}
+            disabled={actionDisabled}
+            onClick={() => runAction(async () => setValidation(await onValidate(toPayload())))}
           >
             Validate Graph
           </Button>
-          <Button size="sm" variant="secondary" onClick={() => onSave(toPayload())}>
+          <Button size="sm" variant="secondary" disabled={actionDisabled} onClick={() => runAction(() => onSave(toPayload()))}>
             Save Pipeline
           </Button>
-          <Button size="sm" onClick={() => onDeploy(toPayload())}>
+          <Button size="sm" disabled={actionDisabled} onClick={() => runAction(() => onDeploy(toPayload()))}>
             Deploy Worker
           </Button>
         </div>
       </div>
+      {savingCopy && <p role="status" className="text-xs text-[#93a1b3]">Creating a pipeline copy…</p>}
+      {actionError && <p role="alert" className="text-xs text-[#fca5a5]">{actionError}</p>}
 
       {validation && (
         <div
@@ -226,8 +299,11 @@ export const PipelineCanvas: React.FC<Props> = ({ initialPipeline, resources, on
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
-            onNodeClick={(_e, n) => setSelectedNodeId(n.id)}
+            onNodeClick={(_e, n) => {
+              if (!invalidJson) setSelectedNodeId(n.id);
+            }}
             fitView
+            minZoom={0.15}
           >
             <Background />
             <Controls />
@@ -260,10 +336,13 @@ export const PipelineCanvas: React.FC<Props> = ({ initialPipeline, resources, on
                 />
               </div>
               <NodeConfigInspector
+                key={selectedNode.id}
                 nodeId={selectedNode.id}
                 nodeType={String(selectedNode.data.nodeType || "")}
                 config={(selectedNode.data.config as Record<string, unknown>) || {}}
                 resources={resources}
+                pipelineSettings={initialPipeline.settings}
+                onJsonValidityChange={(valid) => setInvalidNodeId(valid ? null : selectedNode.id)}
                 onChange={(nextCfg) => {
                   const nType = String(selectedNode.data.nodeType || "");
                   setNodes((nds) =>
@@ -289,6 +368,7 @@ export const PipelineCanvas: React.FC<Props> = ({ initialPipeline, resources, on
                   setNodes((nds) => nds.filter((n) => n.id !== selectedNode.id));
                   setEdges((eds) => eds.filter((e) => e.source !== selectedNode.id && e.target !== selectedNode.id));
                   setSelectedNodeId(null);
+                  setInvalidNodeId(null);
                 }}
               >
                 Remove Node

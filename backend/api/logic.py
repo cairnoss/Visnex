@@ -277,6 +277,8 @@ async def update_camera_assignments(
     old = (
         await db.execute(select(CameraLogicAssignment).where(CameraLogicAssignment.camera_id == camera_id))
     ).scalars().all()
+    retained_ids = {item.logic_id for item in body.assignments}
+    removed = {row.logic_id: row.parameters_json for row in old if row.logic_id not in retained_ids}
     for row in old:
         await db.delete(row)
 
@@ -312,4 +314,6 @@ async def update_camera_assignments(
 
     await record_audit(db, user=user, action="assign_logic", resource_type="camera", resource_id=camera_id)
     await db.commit()
+    for logic_id, parameters in removed.items():
+        await orch.hot_reload_logic(camera_id, logic_id, parameters, enabled=False)
     return {"camera_id": camera_id, "assignments": saved}

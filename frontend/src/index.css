@@ -35,8 +35,13 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* Native <dialog> modal scroll containment */
+/* Center native modals after Tailwind resets their margins. */
 dialog:modal {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  max-block-size: 92vh;
+  overflow: auto;
   overscroll-behavior: contain;
   background: var(--ds-surface);
   color: var(--ds-text);
@@ -48,7 +53,6 @@ dialog:modal {
 
 dialog.ds-dialog-xl:modal {
   max-inline-size: min(96vw, 76rem);
-  max-block-size: 92vh;
 }
 
 dialog::backdrop {

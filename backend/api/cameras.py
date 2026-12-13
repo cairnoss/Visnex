@@ -136,7 +136,11 @@ async def get_camera(camera_id: str, _user: User = Depends(get_current_user), db
         raise HTTPException(status_code=404, detail="Camera not found.")
     rois = (await db.execute(select(ROIConfig).where(ROIConfig.camera_id == camera_id))).scalars().all()
     assigns = (
-        await db.execute(select(CameraLogicAssignment).where(CameraLogicAssignment.camera_id == camera_id))
+        await db.execute(
+            select(CameraLogicAssignment)
+            .where(CameraLogicAssignment.camera_id == camera_id)
+            .order_by(CameraLogicAssignment.updated_at, CameraLogicAssignment.id)
+        )
     ).scalars().all()
 
     data = _serialize_camera(cam)

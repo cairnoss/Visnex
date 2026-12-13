@@ -180,20 +180,22 @@ def create_app(override_settings: Optional[Settings] = None) -> FastAPI:
         camera_id: str,
         token: Optional[str] = Query(None),
         feed: str = Query("both"),
+        pipeline_id: Optional[str] = Query(None),
+        direct_only: bool = Query(False),
     ):
         if not _verify_ws_token(token):
             await websocket.close(code=4401)
             return
         await websocket.accept()
         orch: PipelineOrchestrator = app.state.orchestrator
-        dp: DirectPreviewManager = app.state.direct_preview
         try:
             while True:
-                payload = await orch.fetch_camera_dual_payload(camera_id, feed=feed)
+                payload = None
+                if not direct_only:
+                    payload = await orch.fetch_camera_dual_payload(camera_id, feed=feed, pipeline_id=pipeline_id)
                 if payload is not None:
-                    dp.stop_camera(camera_id)
                     await websocket.send_json(payload)
-                else:
+                elif pipeline_id is None:
                     dp_payload = await _resolve_direct_preview(camera_id, feed)
                     if dp_payload is not None:
                         await websocket.send_json(dp_payload)

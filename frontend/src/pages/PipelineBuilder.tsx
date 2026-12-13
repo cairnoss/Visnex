@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiRequest } from "../services/api";
 import { PipelineBuilderResources } from "../pipeline-builder/NodeConfigInspector";
@@ -14,10 +14,13 @@ interface PipelineRecord {
 
 export const PipelineBuilderPage: React.FC = () => {
   const qc = useQueryClient();
-  const [selectedId, setSelectedId] = useState<string>("");
+  const [selection, setSelection] = useState<{ id: string; editorKey?: string }>({ id: "" });
   const [banner, setBanner] = useState<string>("");
   const [errorBanner, setErrorBanner] = useState<string>("");
   const [deleting, setDeleting] = useState(false);
+  const [copying, setCopying] = useState(false);
+  const pendingCopy = useRef<Promise<PipelineRecord> | null>(null);
+  const editorRevision = useRef(0);
 
   const { data: pipelines = [] } = useQuery({
     queryKey: ["pipelines"],
@@ -45,7 +48,45 @@ export const PipelineBuilderPage: React.FC = () => {
   });
 
   const resources: PipelineBuilderResources = { cameras, models, logicModules, nativePlugins };
-  const active = pipelines.find((p) => p.id === (selectedId || pipelines[0]?.id));
+  const active = pipelines.find((p) => p.id === (selection.id || pipelines[0]?.id));
+  const selectPipeline = (id: string) => {
+    editorRevision.current += 1;
+    setSelection({ id, editorKey: `editor-${editorRevision.current}` });
+  };
+
+  const copyTemplate = (template: PipelineRecord, cfg: PipelineGraphPayload) => {
+    if (pendingCopy.current) return pendingCopy.current;
+    const name = cfg.name === template.name ? `${template.name.slice(0, 121)} (Copy)` : cfg.name;
+    setCopying(true);
+    setErrorBanner("");
+    const request = apiRequest<PipelineRecord>("/api/v1/pipelines", {
+      method: "POST",
+      body: JSON.stringify({ name, description: cfg.description, config: cfg }),
+    }).then((result) => {
+      const copy = { ...result, is_template: false };
+      void qc.cancelQueries({ queryKey: ["pipelines"] });
+      qc.setQueryData<PipelineRecord[]>(["pipelines"], (current) => [...(current ?? []), copy]);
+      setSelection({ id: copy.id, editorKey: selection.editorKey || template.id });
+      setBanner(`Created pipeline '${copy.name}' from template '${template.name}'.`);
+      return copy;
+    }).finally(() => {
+      pendingCopy.current = null;
+      setCopying(false);
+    });
+    pendingCopy.current = request;
+    return request;
+  };
+
+  const savePipeline = async (pipeline: PipelineRecord, cfg: PipelineGraphPayload) => {
+    const target = pipeline.is_template ? await copyTemplate(pipeline, cfg) : pipeline;
+    const name = pipeline.is_template && cfg.name === pipeline.name ? target.name : cfg.name;
+    await apiRequest(`/api/v1/pipelines/${target.id}`, {
+      method: "PUT",
+      body: JSON.stringify({ name, description: cfg.description, config: cfg }),
+    });
+    void qc.invalidateQueries({ queryKey: ["pipelines"] });
+    return { id: target.id, name };
+  };
 
   return (
     <div className="space-y-4">
@@ -58,7 +99,8 @@ export const PipelineBuilderPage: React.FC = () => {
           <select
             aria-label="Select pipeline"
             value={active?.id || ""}
-            onChange={(e) => setSelectedId(e.target.value)}
+            disabled={copying}
+            onChange={(e) => selectPipeline(e.target.value)}
             className="rounded border border-[#2d3b4e] bg-[#131a22] px-3 py-1.5 text-sm text-[#e6edf3]"
           >
             {pipelines.map((p) => (
@@ -72,13 +114,13 @@ export const PipelineBuilderPage: React.FC = () => {
               <Button
                 size="sm"
                 variant="secondary"
-                disabled={deleting}
+                disabled={deleting || copying}
                 onClick={async () => {
                   setErrorBanner("");
                   try {
                     const dup = await apiRequest<PipelineRecord>(`/api/v1/pipelines/${active.id}/duplicate`, { method: "POST" });
                     await qc.invalidateQueries({ queryKey: ["pipelines"] });
-                    setSelectedId(dup.id);
+                    selectPipeline(dup.id);
                   } catch (err) {
                     setErrorBanner(err instanceof Error ? err.message : "Failed to duplicate pipeline.");
                   }
@@ -89,14 +131,14 @@ export const PipelineBuilderPage: React.FC = () => {
               <Button
                 size="sm"
                 variant="danger"
-                disabled={deleting}
+                disabled={deleting || copying}
                 onClick={async () => {
                   setDeleting(true);
                   setErrorBanner("");
                   setBanner("");
                   try {
                     await apiRequest(`/api/v1/pipelines/${active.id}`, { method: "DELETE" });
-                    setSelectedId("");
+                    selectPipeline("");
                     setBanner(`Deleted pipeline '${active.name}'.`);
                     await Promise.all([
                       qc.invalidateQueries({ queryKey: ["pipelines"] }),
@@ -127,27 +169,28 @@ export const PipelineBuilderPage: React.FC = () => {
 
       {active ? (
         <PipelineCanvas
-          key={active.id}
+          key={selection.editorKey || active.id}
           initialPipeline={active.config}
           resources={resources}
+          savingCopy={copying}
+          onFirstEdit={active.is_template && !deleting ? async (cfg) => {
+            try {
+              await copyTemplate(active, cfg);
+            } catch (err) {
+              setErrorBanner(err instanceof Error ? err.message : "Failed to create a template copy.");
+            }
+          } : undefined}
           onValidate={(cfg) => apiRequest("/api/v1/pipelines/validate", { method: "POST", body: JSON.stringify(cfg) })}
           onSave={async (cfg) => {
             setErrorBanner("");
-            await apiRequest(`/api/v1/pipelines/${active.id}`, {
-              method: "PUT",
-              body: JSON.stringify({ name: cfg.name, config: cfg }),
-            });
-            setBanner(`Saved pipeline '${cfg.name}'.`);
-            qc.invalidateQueries({ queryKey: ["pipelines"] });
+            const saved = await savePipeline(active, cfg);
+            setBanner(`Saved pipeline '${saved.name}'.`);
           }}
           onDeploy={async (cfg) => {
             setErrorBanner("");
-            await apiRequest(`/api/v1/pipelines/${active.id}`, {
-              method: "PUT",
-              body: JSON.stringify({ name: cfg.name, config: cfg }),
-            });
-            const dep = await apiRequest<{ worker_pid: number }>(`/api/v1/pipelines/${active.id}/deploy`, { method: "POST" });
-            setBanner(`Deployed worker PID ${dep.worker_pid} for '${cfg.name}'.`);
+            const saved = await savePipeline(active, cfg);
+            const dep = await apiRequest<{ worker_pid: number }>(`/api/v1/pipelines/${saved.id}/deploy`, { method: "POST" });
+            setBanner(`Deployed worker PID ${dep.worker_pid} for '${saved.name}'.`);
             qc.invalidateQueries({ queryKey: ["deployments"] });
           }}
         />

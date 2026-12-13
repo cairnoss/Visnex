@@ -26,6 +26,8 @@ export interface StreamFramePayload {
   pipeline_id?: string;
   frame_number: number;
   fps: number;
+  width?: number;
+  height?: number;
   runtime_mode: string;
   frame_b64?: string;
   raw_frame_b64?: string;
@@ -40,6 +42,10 @@ export interface StreamFramePayload {
 interface Props {
   cameraId: string;
   cameraName: string;
+  pipelineId?: string;
+  directOnly?: boolean;
+  showAiControls?: boolean;
+  onAiChange?: () => void;
   viewMode?: StreamViewMode;
   compact?: boolean;
   onViewModeChange?: (mode: StreamViewMode) => void;
@@ -48,18 +54,23 @@ interface Props {
 export const CameraFeedViewer: React.FC<Props> = ({
   cameraId,
   cameraName,
+  pipelineId,
+  directOnly = false,
+  showAiControls = true,
+  onAiChange,
   viewMode: controlledMode,
   compact = false,
   onViewModeChange,
 }) => {
   const [localMode, setLocalMode] = useState<StreamViewMode>("side_by_side");
-  const viewMode = controlledMode ?? localMode;
+  const viewMode = directOnly ? "raw" : controlledMode ?? localMode;
   const setViewMode = (m: StreamViewMode) => {
     setLocalMode(m);
     onViewModeChange?.(m);
   };
 
   const [payload, setPayload] = useState<StreamFramePayload | null>(null);
+  const [imageAspectRatio, setImageAspectRatio] = useState<number | null>(null);
   const [connState, setConnState] = useState<"connecting" | "live" | "reconnecting">("connecting");
   const [splitPercent, setSplitPercent] = useState(50);
   const [showVectorBoxes, setShowVectorBoxes] = useState(true);
@@ -77,6 +88,7 @@ export const CameraFeedViewer: React.FC<Props> = ({
     setDeployErr("");
     try {
       await apiRequest(`/api/v1/cameras/${cameraId}/quick-deploy`, { method: "POST" });
+      onAiChange?.();
     } catch (err) {
       setDeployErr(err instanceof Error ? err.message : "Failed to deploy AI pipeline");
     } finally {
@@ -91,6 +103,7 @@ export const CameraFeedViewer: React.FC<Props> = ({
     try {
       await apiRequest(`/api/v1/pipelines/${payload.pipeline_id}/stop`, { method: "POST" });
       setPayload(null);
+      onAiChange?.();
     } catch (err) {
       setDeployErr(err instanceof Error ? err.message : "Failed to stop AI pipeline");
     } finally {
@@ -106,10 +119,15 @@ export const CameraFeedViewer: React.FC<Props> = ({
     const connect = () => {
       if (closed) return;
       setConnState((prev) => (prev === "live" ? "reconnecting" : "connecting"));
-      ws = new WebSocket(buildWsUrl(`/ws/streams/${cameraId}?feed=both`));
+      const query = new URLSearchParams({ feed: "both" });
+      if (pipelineId) query.set("pipeline_id", pipelineId);
+      if (directOnly) query.set("direct_only", "true");
+      ws = new WebSocket(buildWsUrl(`/ws/streams/${encodeURIComponent(cameraId)}?${query}`));
       ws.onmessage = (evt) => {
         try {
           const data = JSON.parse(evt.data) as StreamFramePayload;
+          if (pipelineId && data.pipeline_id !== pipelineId) return;
+          if (directOnly && data.runtime_mode !== "direct_preview") return;
           setPayload(data);
           setConnState("live");
         } catch {
@@ -133,7 +151,7 @@ export const CameraFeedViewer: React.FC<Props> = ({
       if (retryTimer) window.clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [cameraId]);
+  }, [cameraId, pipelineId, directOnly]);
 
   const classCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -145,6 +163,21 @@ export const CameraFeedViewer: React.FC<Props> = ({
 
   const rawSrc = payload?.raw_frame_b64 ? `data:image/jpeg;base64,${payload.raw_frame_b64}` : null;
   const aiSrc = payload?.frame_b64 ? `data:image/jpeg;base64,${payload.frame_b64}` : rawSrc;
+  const frameAspectRatio = imageAspectRatio ??
+    (payload?.width && payload.height ? payload.width / payload.height : null);
+
+  const renderAiFrame = () => aiSrc && (
+    <img
+      src={aiSrc}
+      alt={`AI detection output for ${cameraName}`}
+      className="h-full w-full object-contain"
+      onLoad={({ currentTarget }) => {
+        if (currentTarget.naturalWidth && currentTarget.naturalHeight) {
+          setImageAspectRatio(currentTarget.naturalWidth / currentTarget.naturalHeight);
+        }
+      }}
+    />
+  );
 
   const downloadFrame = (b64: string | undefined, suffix: string) => {
     if (!b64) return;
@@ -155,59 +188,61 @@ export const CameraFeedViewer: React.FC<Props> = ({
   };
 
   const renderSvgOverlay = () => {
-    if (!payload || (!showVectorBoxes && !showRois)) return null;
+    if (!payload || !aiSrc || !frameAspectRatio || (!showVectorBoxes && !showRois)) return null;
     return (
       <svg
-        viewBox="0 0 1 1"
-        preserveAspectRatio="none"
+        viewBox={`0 0 ${frameAspectRatio} 1`}
+        preserveAspectRatio="xMidYMid meet"
         aria-hidden="true"
         className="pointer-events-none absolute inset-0 h-full w-full"
       >
-        {showRois &&
-          (payload.rois || []).map((roi, idx) =>
-            roi.points?.length >= 3 ? (
-              <polygon
-                key={`roi-${idx}`}
-                points={roi.points.map((p) => p.join(",")).join(" ")}
-                fill="none"
-                stroke={roi.color || "#76B900"}
-                strokeWidth={0.004}
-                strokeDasharray="0.012 0.008"
-              />
-            ) : null
-          )}
-        {showRois &&
-          (payload.lines || []).map((ln, idx) =>
-            ln.start?.length === 2 && ln.end?.length === 2 ? (
-              <line
-                key={`ln-${idx}`}
-                x1={ln.start[0]}
-                y1={ln.start[1]}
-                x2={ln.end[0]}
-                y2={ln.end[1]}
-                stroke={ln.color || "#F59E0B"}
-                strokeWidth={0.005}
-              />
-            ) : null
-          )}
-        {showVectorBoxes &&
-          (payload.objects || []).map((obj, idx) => {
-            if (!obj.bbox || obj.bbox.length < 4) return null;
-            const [x, y, w, h] = obj.bbox;
-            const stroke = obj.label === "person" ? "#76B900" : "#38BDF8";
-            return (
-              <rect
-                key={`obj-${idx}-${obj.tracking_id ?? idx}`}
-                x={x}
-                y={y}
-                width={w}
-                height={h}
-                fill="none"
-                stroke={stroke}
-                strokeWidth={0.004}
-              />
-            );
-          })}
+        <svg width={frameAspectRatio} height={1} viewBox="0 0 1 1" preserveAspectRatio="none" overflow="hidden">
+          {showRois &&
+            (payload.rois || []).map((roi, idx) =>
+              roi.points?.length >= 3 ? (
+                <polygon
+                  key={`roi-${idx}`}
+                  points={roi.points.map((p) => p.join(",")).join(" ")}
+                  fill="none"
+                  stroke={roi.color || "#76B900"}
+                  strokeWidth={0.004}
+                  strokeDasharray="0.012 0.008"
+                />
+              ) : null
+            )}
+          {showRois &&
+            (payload.lines || []).map((ln, idx) =>
+              ln.start?.length === 2 && ln.end?.length === 2 ? (
+                <line
+                  key={`ln-${idx}`}
+                  x1={ln.start[0]}
+                  y1={ln.start[1]}
+                  x2={ln.end[0]}
+                  y2={ln.end[1]}
+                  stroke={ln.color || "#F59E0B"}
+                  strokeWidth={0.005}
+                />
+              ) : null
+            )}
+          {showVectorBoxes &&
+            (payload.objects || []).map((obj, idx) => {
+              if (!obj.bbox || obj.bbox.length < 4) return null;
+              const [x, y, w, h] = obj.bbox;
+              const stroke = obj.label === "person" ? "#76B900" : "#38BDF8";
+              return (
+                <rect
+                  key={`obj-${idx}-${obj.tracking_id ?? idx}`}
+                  x={x}
+                  y={y}
+                  width={w}
+                  height={h}
+                  fill="none"
+                  stroke={stroke}
+                  strokeWidth={0.004}
+                />
+              );
+            })}
+        </svg>
       </svg>
     );
   };
@@ -219,9 +254,11 @@ export const CameraFeedViewer: React.FC<Props> = ({
           <div>
             Connecting to stream for <span className="font-mono text-[#e6edf3]">{cameraId}</span>…
           </div>
-          <Button size="sm" onClick={startAiDetection} disabled={deployingAi}>
-            {deployingAi ? "Starting AI Pipeline…" : "Start AI Detection Pipeline"}
-          </Button>
+          {showAiControls && !pipelineId && (
+            <Button size="sm" onClick={startAiDetection} disabled={deployingAi}>
+              {deployingAi ? "Starting AI Pipeline…" : "Start AI Detection Pipeline"}
+            </Button>
+          )}
           {deployErr && <span className="text-[#fca5a5]">{deployErr}</span>}
         </div>
       );
@@ -249,7 +286,7 @@ export const CameraFeedViewer: React.FC<Props> = ({
               <span>{payload?.objects?.length ?? 0} detections</span>
             </div>
             <div className="relative aspect-video w-full overflow-hidden rounded border border-[#76b900]/40 bg-[#070a0e]">
-              {aiSrc && <img src={aiSrc} alt={`AI detection output for ${cameraName}`} className="h-full w-full object-contain" />}
+              {renderAiFrame()}
               {renderSvgOverlay()}
             </div>
           </div>
@@ -261,7 +298,7 @@ export const CameraFeedViewer: React.FC<Props> = ({
       return (
         <div className="space-y-2">
           <div className="relative aspect-video w-full overflow-hidden rounded border border-[#243040] bg-[#070a0e]">
-            {aiSrc && <img src={aiSrc} alt={`AI detection output for ${cameraName}`} className="h-full w-full object-contain" />}
+            {renderAiFrame()}
             {renderSvgOverlay()}
             {rawSrc && (
               <div
@@ -313,7 +350,7 @@ export const CameraFeedViewer: React.FC<Props> = ({
 
     return (
       <div className="relative aspect-video w-full overflow-hidden rounded border border-[#76b900]/40 bg-[#070a0e]">
-        {aiSrc && <img src={aiSrc} alt={`AI detection output for ${cameraName}`} className="h-full w-full object-contain" />}
+        {renderAiFrame()}
         {renderSvgOverlay()}
       </div>
     );
@@ -333,15 +370,15 @@ export const CameraFeedViewer: React.FC<Props> = ({
                 {payload.runtime_mode === "direct_preview" ? "Direct RTSP Live" : payload.runtime_mode} • {payload.fps} FPS
               </Badge>
             )}
-            {isAiRunning ? (
+            {showAiControls && (isAiRunning ? (
               <Button size="sm" variant="danger" onClick={stopAiDetection} disabled={stoppingAi}>
                 {stoppingAi ? "Stopping AI…" : "Stop AI Detection"}
               </Button>
-            ) : (
+            ) : !pipelineId && (
               <Button size="sm" onClick={startAiDetection} disabled={deployingAi}>
                 {deployingAi ? "Starting AI…" : "Start AI Detection"}
               </Button>
-            )}
+            ))}
           </div>
           <div className="font-mono text-[11px] text-[#93a1b3]">
             Camera: {cameraId} {payload?.pipeline_id ? `• Pipeline: ${payload.pipeline_id}` : ""}
@@ -354,7 +391,7 @@ export const CameraFeedViewer: React.FC<Props> = ({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-1">
+        {!directOnly && <div className="flex flex-wrap items-center gap-1">
           {(
             [
               ["side_by_side", "Side-by-Side"],
@@ -376,7 +413,7 @@ export const CameraFeedViewer: React.FC<Props> = ({
               {label}
             </button>
           ))}
-        </div>
+        </div>}
       </div>
 
       {renderViewport()}

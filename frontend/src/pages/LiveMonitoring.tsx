@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiRequest } from "../services/api";
 import { Button, Card } from "../components/ui/Primitives";
@@ -8,7 +8,13 @@ interface ActiveStream {
   camera_id: string;
   name: string;
   pipeline_id: string;
-  fps: number;
+}
+
+interface WallCamera {
+  id: string;
+  name: string;
+  enabled: boolean;
+  assigned_pipeline_id?: string | null;
 }
 
 export const LiveMonitoringPage: React.FC = () => {
@@ -19,7 +25,7 @@ export const LiveMonitoringPage: React.FC = () => {
 
   const { data: cameras = [] } = useQuery({
     queryKey: ["cameras"],
-    queryFn: () => apiRequest<Array<{ id: string; name: string }>>("/api/v1/cameras"),
+    queryFn: () => apiRequest<WallCamera[]>("/api/v1/cameras"),
     refetchInterval: 5000,
   });
 
@@ -27,6 +33,11 @@ export const LiveMonitoringPage: React.FC = () => {
     queryKey: ["active-streams"],
     queryFn: () => apiRequest<ActiveStream[]>("/api/v1/streams/active"),
     refetchInterval: 3000,
+  });
+
+  const { data: pipelines = [] } = useQuery({
+    queryKey: ["pipelines"],
+    queryFn: () => apiRequest<Array<{ id: string; name: string }>>("/api/v1/pipelines"),
   });
 
   const quickDeploy = useMutation({
@@ -39,18 +50,20 @@ export const LiveMonitoringPage: React.FC = () => {
     onError: (err: Error) => setDeployMsg(err.message),
   });
 
-  const feedTargets = useMemo(() => {
-    const map = new Map<string, { id: string; name: string }>();
-    for (const s of activeStreams) {
-      map.set(s.camera_id, { id: s.camera_id, name: s.name || s.camera_id });
+  const camerasById = new Map(cameras.map((camera) => [camera.id, camera]));
+  const pipelineOutputs = new Map<string, ActiveStream[]>();
+  const cameraOutputs = new Map<string, ActiveStream>();
+  for (const stream of activeStreams) {
+    if (camerasById.get(stream.camera_id)?.assigned_pipeline_id === stream.pipeline_id) {
+      cameraOutputs.set(stream.camera_id, stream);
+      continue;
     }
-    for (const c of cameras) {
-      if (!map.has(c.id)) {
-        map.set(c.id, { id: c.id, name: c.name });
-      }
-    }
-    return Array.from(map.values());
-  }, [activeStreams, cameras]);
+    const outputs = pipelineOutputs.get(stream.pipeline_id) ?? [];
+    outputs.push(stream);
+    pipelineOutputs.set(stream.pipeline_id, outputs);
+  }
+  const wallCameras = cameras.filter((camera) => camera.enabled || cameraOutputs.has(camera.id));
+  const gridClass = `grid gap-4 ${gridCols === 1 ? "grid-cols-1" : gridCols === 2 ? "lg:grid-cols-2" : "lg:grid-cols-3"}`;
 
   return (
     <div className="space-y-4">
@@ -112,7 +125,7 @@ export const LiveMonitoringPage: React.FC = () => {
         </div>
       )}
 
-      {feedTargets.length === 0 ? (
+      {wallCameras.length === 0 && pipelineOutputs.size === 0 ? (
         <Card className="space-y-3">
           <p className="text-sm text-[#93a1b3]">
             No cameras or active pipeline streams detected yet. Add an RTSP camera or quick-deploy the sample pipeline to watch the live feed and AI detection output.
@@ -122,21 +135,51 @@ export const LiveMonitoringPage: React.FC = () => {
           </Button>
         </Card>
       ) : (
-        <div
-          className={`grid gap-4 ${
-            gridCols === 1 ? "grid-cols-1" : gridCols === 2 ? "lg:grid-cols-2" : "lg:grid-cols-3"
-          }`}
-        >
-          {feedTargets.map((cam) => (
-            <CameraFeedViewer
-              key={cam.id}
-              cameraId={cam.id}
-              cameraName={cam.name}
-              viewMode={globalMode}
-              onViewModeChange={setGlobalMode}
-            />
-          ))}
-        </div>
+        <>
+          <section className="space-y-3" aria-labelledby="pipeline-outputs-title">
+            <h2 id="pipeline-outputs-title" className="text-base font-semibold">Pipeline Outputs</h2>
+            {pipelineOutputs.size === 0 && (
+              <p className="text-xs text-[#93a1b3]">Deploy a pipeline to see its output here.</p>
+            )}
+            {Array.from(pipelineOutputs, ([pipelineId, streams]) => (
+              <div key={pipelineId} className="space-y-2">
+                <h3 className="text-sm text-[#cbd5e1]">{pipelines.find((pipeline) => pipeline.id === pipelineId)?.name ?? pipelineId}</h3>
+                <div className={gridClass}>
+                  {streams.map((stream) => (
+                    <CameraFeedViewer
+                      key={stream.camera_id}
+                      cameraId={stream.camera_id}
+                      cameraName={stream.name || stream.camera_id}
+                      pipelineId={pipelineId}
+                      showAiControls={false}
+                      viewMode={globalMode}
+                      onViewModeChange={setGlobalMode}
+                    />
+                  ))}
+                </div>
+              </div>
+            ))}
+          </section>
+          <section className="space-y-3" aria-labelledby="camera-outputs-title">
+            <h2 id="camera-outputs-title" className="text-base font-semibold">Camera Feeds &amp; Assigned Logic</h2>
+            <div className={gridClass}>
+              {wallCameras.map((camera) => {
+                const pipelineId = cameraOutputs.get(camera.id)?.pipeline_id;
+                return (
+                  <CameraFeedViewer
+                    key={`${camera.id}:${pipelineId ?? "direct"}`}
+                    cameraId={camera.id}
+                    cameraName={camera.name}
+                    pipelineId={pipelineId}
+                    directOnly={!pipelineId}
+                    viewMode={globalMode}
+                    onViewModeChange={setGlobalMode}
+                  />
+                );
+              })}
+            </div>
+          </section>
+        </>
       )}
     </div>
   );
